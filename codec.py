@@ -267,7 +267,7 @@ def answer_format(labels: Sequence[str], encoding: str = "names") -> str:
     true checks. The model only classifies; the bitmask is built locally.
     ``int``: one 0-255 integer per item, the sum of the true checks' weights.
     Shortest reply, but the model has to classify and add in a single token,
-    which measurably costs accuracy (see README, "Measured results").
+    which measurably costs accuracy (see README, "What it saves, measured").
     """
     _check_labels(labels)
     if encoding == "names":
@@ -290,13 +290,24 @@ def answer_budget(items: int, labels: Sequence[str], encoding: str = "names",
                   margin: float = 1.5) -> int:
     """Hard ``max_tokens`` for a batch: the worst-case reply times ``margin``.
 
-    ``int`` uses six tokens per item (three digits, a comma, a space, slack).
-    ``names`` is sized for every check being true on every item.
+    The worst case is every check true on every item, written the loosest way
+    a model writes it (a space after each separator, inside a code fence), measured with
+    :func:`estimate_tokens`. Nothing here is a fixed per-item constant.
     """
+    return math.ceil(estimate_tokens(worst_reply(items, labels, encoding)) * margin)
+
+
+def worst_reply(items: int, labels: Sequence[str], encoding: str = "names") -> str:
+    """The longest valid reply for ``items`` inputs under ``encoding``."""
+    _check_labels(labels)
     if encoding == "int":
-        return items * 6 + 4
-    worst = ",".join(f'"{i}":{list(labels)}' for i in range(items))
-    return math.ceil(estimate_tokens(worst) * margin) + 8
+        body = "[" + ", ".join([str((1 << len(labels)) - 1)] * items) + "]"
+    elif encoding == "names":
+        every = json.dumps(list(labels))
+        body = "{" + ", ".join(f'"{i}": {every}' for i in range(items)) + "}"
+    else:
+        raise ValueError(f"unknown encoding {encoding!r} (names | int)")
+    return f"```json\n{body}\n```"     # models without prefill often add the fence
 
 
 def _strip_fences(text: str) -> str:
@@ -308,7 +319,8 @@ def parse_answers(text: str, expected: int, labels: Sequence[str],
     """Parse a model reply into ``expected`` bitmask integers.
 
     The reply may lack its opening bracket (assistant prefill) or its closing
-    one (stop sequence) and may be wrapped in a code fence. Raises
+    one (stop sequence), may be wrapped in a code fence, and may have prose
+    before or after the JSON. Raises
     :class:`AnswerError` when an item is missing or extra, a check name is
     unknown, or a value cannot be a mask over ``labels``.
     """
@@ -327,9 +339,13 @@ def parse_answers(text: str, expected: int, labels: Sequence[str],
             values.append(int(token))
         return values
 
-    if not body.startswith("{"):
+    if "{" in body:                      # drop prose around the object
+        body = body[body.index("{"):]
+        if "}" in body:
+            body = body[:body.rindex("}") + 1]
+    else:                                # the opening brace was prefilled
         body = "{" + body
-    if not body.endswith("}"):
+    if not body.endswith("}"):           # the stop sequence removed it
         body += "}"
     try:
         data = json.loads(body)

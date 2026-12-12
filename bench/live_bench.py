@@ -1,7 +1,7 @@
 """Live benchmark against any OpenAI-compatible endpoint. Spends real tokens.
 
     python bench/live_bench.py --base-url https://openrouter.ai/api/v1 \
-        --model anthropic/claude-haiku-4.5 --prefill
+        --model anthropic/claude-haiku-5.5 --extra-body '{"reasoning":{"enabled":false}}'
 
 Runs the same labelled audit tasks through the naive pipeline (one call per
 task, JSON-object answers) and the token-floor pipeline (dedup + batch +

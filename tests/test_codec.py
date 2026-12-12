@@ -177,6 +177,8 @@ LABELS = ["a", "b", "c"]
     '{"0":["a"],"1":[],"2":["b","c"]',                # stop sequence only
     '```json\n{\n  "0": ["a"],\n  "1": [],\n  "2": ["c", "b"]\n}\n```',
     '\n  "0": ["a"],\n  "1": [],\n  "2": ["b", "c", "c"]\n',
+    'Here are the results:\n{"0":["a"],"1":[],"2":["b","c"]}\nLet me know if you need more.',
+    'Sure. {"0":["a"],"1":[],"2":["b","c"]',          # prose, then cut by the stop sequence
 ])
 def test_parse_names_accepts_every_shape_a_model_returns(text):
     assert codec.parse_answers(text, 3, LABELS) == [1, 0, 6]
@@ -214,10 +216,13 @@ def test_answer_format_and_budget():
     assert "1=a, 2=b, 4=c" in ints
     with pytest.raises(ValueError):
         codec.answer_format(LABELS, "morse")
-    assert codec.answer_budget(10, LABELS, "int") == 64
-    worst = '{' + ",".join(f'"{i}":["a","b","c"]' for i in range(10)) + '}'
-    assert codec.answer_budget(10, LABELS) >= codec.estimate_tokens(worst)
-    assert codec.answer_budget(10, LABELS) > codec.answer_budget(5, LABELS)
+    for encoding in ("names", "int"):
+        worst = codec.worst_reply(10, LABELS, encoding)
+        assert codec.parse_answers(worst, 10, LABELS, encoding) == [7] * 10
+        assert codec.answer_budget(10, LABELS, encoding, 1.0) == codec.estimate_tokens(worst)
+        assert codec.answer_budget(10, LABELS, encoding, 1.5) == -(-codec.estimate_tokens(worst) * 3 // 2)
+        assert codec.answer_budget(10, LABELS, encoding) > codec.answer_budget(5, LABELS, encoding)
+    assert codec.answer_budget(4, EIGHT) > codec.answer_budget(4, LABELS)   # scales with the labels
 
 
 # -- bitmask ---------------------------------------------------------------- #

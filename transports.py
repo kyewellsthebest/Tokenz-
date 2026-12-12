@@ -123,12 +123,15 @@ class AnthropicTransport:
             raise TransportError(f"connection error: {exc}") from exc
         text = "".join(block.text for block in message.content if block.type == "text")
         usage = message.usage
+        cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0
+        cache_write = getattr(usage, "cache_creation_input_tokens", 0) or 0
         return Reply(
             text=text,
-            input_tokens=usage.input_tokens,
+            # usage.input_tokens counts only the uncached part of the prompt
+            input_tokens=usage.input_tokens + cache_read + cache_write,
             output_tokens=usage.output_tokens,
-            cache_read_tokens=getattr(usage, "cache_read_input_tokens", 0) or 0,
-            cache_write_tokens=getattr(usage, "cache_creation_input_tokens", 0) or 0,
+            cache_read_tokens=cache_read,
+            cache_write_tokens=cache_write,
             truncated=message.stop_reason == "max_tokens",
             refused=message.stop_reason == "refusal",
         )

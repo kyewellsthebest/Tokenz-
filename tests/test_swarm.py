@@ -83,12 +83,12 @@ class Clock:
         return self.now
 
 
-def run(job_, cfg=None, transport=None, clock=None, seed=1):
+def run(job_, cfg=None, transport=None, clock=None, seed=1, ledger=None, log=None):
     transport = transport or FakeTransport()
     clock = clock or Clock()
     engine = swarm.Swarm(cfg or config(), transport, sleep=clock.sleep,
-                         rng=random.Random(seed), clock=clock)
-    return asyncio.run(engine.run(job_)), transport, clock
+                         rng=random.Random(seed), clock=clock, log=log or (lambda message: None))
+    return asyncio.run(engine.run(job_, ledger)), transport, clock
 
 
 # -- batching and request shape ------------------------------------------- #
@@ -112,12 +112,13 @@ def test_request_is_single_turn_with_stop_and_hard_cap():
     assert request.user.startswith("0: item 0\n1: item 1")
 
 
-def test_int_encoding_uses_bracket_prefill_and_six_tokens_per_item():
+def test_int_encoding_uses_bracket_stop_and_worst_case_cap():
     def ints(request):
         return Reply(json.dumps([truth(t) for t in items_of(request)])[:-1], 50, 5)
     result, transport, _ = run(job(10), config(output__encoding="int"), FakeTransport(ints))
     request = transport.requests[0]
-    assert request.stop == ("]",) and request.prefill == "[" and request.max_tokens == 64
+    assert request.stop == ("]",) and request.prefill == "["
+    assert request.max_tokens == codec.answer_budget(10, LABELS, "int", 1.5)
     assert "1=a, 2=b, 4=c" in request.static
     assert result.masks == {f"t{i}": i % 8 for i in range(10)}
 
@@ -342,6 +343,180 @@ def test_cache_is_warmed_only_when_the_prefix_is_long_enough():
     assert order[:3] == ["start", "start", "start"]
 
 
+def test_short_prefix_is_reported_and_never_padded():
+    cfg = config()
+    cfg["model_profiles"]["default"]["cache_min_tokens"] = 512
+    notes: list[str] = []
+    _, transport, _ = run(job(12), cfg, log=notes.append)
+    assert len(notes) == 1 and "below the 512-token minimum" in notes[0]
+    assert codec.estimate_tokens(transport.requests[0].static) < 100      # not padded
+
+    notes.clear()
+    run(job(12, context="context sentence. " * 200), cfg, log=notes.append)
+    assert notes == []                                                    # long enough: silent
+
+
+def test_batch_size_can_go_down_to_one():
+    result, transport, _ = run(job(4), config(batching__batch_size=1))
+    assert [items_of(r) for r in transport.requests] == [[f"item {i}"] for i in range(4)]
+    assert len(result.masks) == 4
+
+
+def test_a_failure_is_copied_to_every_task_that_shares_the_input():
+    def poisoned(request):
+        if "item 2" in items_of(request):
+            return Reply("no", 50, 5, refused=True)
+        return good(request)
+    result, _, _ = run(job(9, unique=3), transport=FakeTransport(poisoned))
+    assert result.errors == {"t2": "model refused", "t5": "model refused", "t8": "model refused"}
+    assert len(result.masks) == 6
+
+
+@pytest.mark.parametrize("status,retried", [
+    (408, True), (409, True), (429, True), (500, True), (503, True), (529, True), (None, True),
+    (400, False), (401, False), (403, False), (404, False),
+])
+def test_which_statuses_are_retried(status, retried):
+    calls = []
+
+    def flaky(request):
+        calls.append(1)
+        if len(calls) == 1:
+            raise TransportError("boom", status)
+        return good(request)
+    result, _, _ = run(job(3), transport=FakeTransport(flaky))
+    assert len(calls) == (2 if retried else 1)
+    assert bool(result.errors) is not retried
+
+
+# -- dry run ---------------------------------------------------------------- #
+
+class NoCalls:
+    async def complete(self, request):
+        raise AssertionError("a dry run must not call the model")
+
+
+def test_dry_run_reports_the_plan_and_makes_no_call():
+    cfg = config()
+    report = swarm.Swarm(cfg, NoCalls()).estimate(job(100, unique=30))
+    assert report["dry_run"] is True
+    assert (report["tasks"], report["unique"], report["batches"]) == (100, 30, 3)
+    static = swarm.static_prefix(job(1), cfg)
+    assert report["estimated_in"] > 3 * codec.estimate_tokens(static)
+    assert report["estimated_out_max"] == 3 * codec.answer_budget(10, LABELS, "names", 1.5)
+    assert report["rejected"] == 0 and report["resumed"] == 0
+
+
+def test_dry_run_estimate_matches_what_a_real_run_sends():
+    cfg = config()
+    report = swarm.Swarm(cfg, None).estimate(job(25))
+    _, transport, _ = run(job(25), cfg)
+    sent = sum(codec.estimate_tokens(r.static) + codec.estimate_tokens(r.user)
+               for r in transport.requests)
+    assert report["estimated_in"] == sent and report["batches"] == len(transport.requests)
+
+
+def test_cli_dry_run_needs_no_key_and_no_transport(tmp_path, monkeypatch, capsys):
+    tasks = tmp_path / "tasks.json"
+    tasks.write_text(json.dumps({
+        "instruction": "Check things.", "labels": LABELS,
+        "tasks": [{"id": f"t{i}", "input": f"item {i % 6}"} for i in range(14)]}))
+
+    def forbidden(cfg):
+        raise AssertionError("a dry run must not build a transport")
+    monkeypatch.setattr(swarm, "make_transport", forbidden)
+    assert swarm.main([str(tasks), "--dry-run"]) == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["tasks"] == 14 and printed["unique"] == 6 and printed["batches"] == 1
+    assert printed["estimated_in"] > 0 and printed["estimated_out_max"] > 0
+    assert "prompt caching" in printed["cache"]
+
+
+# -- resume ----------------------------------------------------------------- #
+
+def test_resume_skips_finished_batches_after_an_interruption(tmp_path):
+    cfg = config(concurrency__max_in_flight=1)        # one batch at a time, in order
+    the_job = job(60, unique=30)
+    path = tmp_path / "done.jsonl"
+
+    class Interrupted(FakeTransport):
+        async def complete(self, request):
+            if len(self.requests) == 2:               # the third batch never returns
+                raise KeyboardInterrupt
+            return await super().complete(request)
+
+    first = Interrupted()
+    with pytest.raises(KeyboardInterrupt):
+        run(the_job, cfg, first, ledger=swarm.Ledger(path, the_job, cfg))
+    finished = [item for request in first.requests for item in items_of(request)]
+    assert len(finished) == 20 and len(path.read_text().splitlines()) == 20
+
+    def only_new(request):
+        assert not set(items_of(request)) & set(finished), "a finished batch was re-sent"
+        return good(request)
+
+    result, second, _ = run(the_job, cfg, FakeTransport(only_new),
+                            ledger=swarm.Ledger(path, the_job, cfg))
+    assert len(second.requests) == 1 and len(items_of(second.requests[0])) == 10
+    assert result.masks == {f"t{i}": (i % 30) % 8 for i in range(60)} and not result.errors
+    assert result.resumed == 20 and result.usage.calls == 1
+    assert len(path.read_text().splitlines()) == 30
+
+    third = run(the_job, cfg, NoCalls(), ledger=swarm.Ledger(path, the_job, cfg))[0]
+    assert third.masks == result.masks and third.usage.calls == 0      # nothing costs twice
+
+
+def test_resume_does_not_record_failures(tmp_path):
+    cfg = config()
+    the_job = job(10)
+    path = tmp_path / "done.jsonl"
+
+    def poisoned(request):
+        items = items_of(request)
+        if "item 7" in items:
+            return Reply("I cannot help with that.", 50, 5, refused=True)
+        return good(request)
+
+    result, _, _ = run(the_job, cfg, FakeTransport(poisoned), ledger=swarm.Ledger(path, the_job, cfg))
+    assert list(result.errors) == ["t7"]
+    keys = {json.loads(line)["key"] for line in path.read_text().splitlines()}
+    assert len(keys) == 9 and codec.payload_hash("item 7") not in keys
+
+    retried, transport, _ = run(the_job, cfg, ledger=swarm.Ledger(path, the_job, cfg))
+    assert [items_of(r) for r in transport.requests] == [["item 7"]]    # only the failure is retried
+    assert not retried.errors and len(retried.masks) == 10
+
+
+def test_resume_file_is_scoped_to_the_job_and_survives_a_torn_line(tmp_path):
+    cfg = config()
+    path = tmp_path / "done.jsonl"
+    run(job(5), cfg, ledger=swarm.Ledger(path, job(5), cfg))
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write('{"job":"deadbeef","key":"x","ma')               # cut short mid-write
+
+    other = swarm.Job("A different instruction.", LABELS, job(5).tasks)
+    _, transport, _ = run(other, cfg, ledger=swarm.Ledger(path, other, cfg))
+    assert len(transport.requests) == 1                               # other job: nothing reused
+    same = run(job(5), cfg, NoCalls(), ledger=swarm.Ledger(path, job(5), cfg))[0]
+    assert same.resumed == 5 and len(same.masks) == 5
+
+
+def test_cli_resume_flag(tmp_path, monkeypatch, capsys):
+    tasks = tmp_path / "tasks.json"
+    tasks.write_text(json.dumps({
+        "instruction": "Check things.", "labels": LABELS,
+        "tasks": [{"id": f"t{i}", "input": f"item {i}"} for i in range(4)]}))
+    done = tmp_path / "done.jsonl"
+    monkeypatch.setattr(swarm, "make_transport", lambda cfg: FakeTransport())
+    assert swarm.main([str(tasks), "--resume", str(done)]) == 0
+    first = json.loads(capsys.readouterr().out)
+    monkeypatch.setattr(swarm, "make_transport", lambda cfg: NoCalls())
+    assert swarm.main([str(tasks), "--resume", str(done)]) == 0
+    second = json.loads(capsys.readouterr().out)
+    assert second["true"] == first["true"] and second["resumed"] == 4
+    assert second["usage"]["calls"] == 0 and first["errors"] == {}
+
+
 # -- interning -------------------------------------------------------------- #
 
 def test_repeated_paths_are_aliased_with_a_legend():
@@ -388,7 +563,7 @@ def test_summary_lists_task_ids_per_true_check():
     result, _, _ = run(job(4))
     summary = result.summary()
     assert summary["true"] == {"a": ["t1", "t3"], "b": ["t2", "t3"], "c": []}
-    assert summary["usage"]["calls"] == 1 and "errors" not in summary
+    assert summary["usage"]["calls"] == 1 and summary["errors"] == {}
     assert result.flags()["t3"] == {"a": True, "b": True, "c": False}
 
 
@@ -467,8 +642,13 @@ def test_demo_runs_offline_without_key_or_network():
     assert "100/100 task ids received the right mask" in report
     naive_total = int(re.search(r"^  naive\s+\d+\s+\d+\s+\d+\s+(\d+)", report, re.M).group(1))
     floor_total = int(re.search(r"^  token-floor \(shipped config\)\s+\d+\s+\d+\s+\d+\s+(\d+)", report, re.M).group(1))
-    claimed = float(re.search(r"shipped config:\s+([\d.]+)%", report).group(1))
+    claimed = float(re.search(r"this workload \(70% duplicates\):\s+([\d.]+)%", report).group(1))
     assert claimed == pytest.approx(100 * (naive_total - floor_total) / naive_total, abs=0.06)
+    assert done.stderr == ""
+    for needed in ("0% duplicates (dedup off)", "not of the tool", "simulated model is always",
+                   "NOT a\n  multi-turn tool-using subagent", "dedup off", "interning", "int-bitmask",
+                   "Prompt caching: static prefix", "Estimated cost at config.yaml prices"):
+        assert needed in report, needed
 
 
 def test_demo_numbers_are_computed_from_the_workload():

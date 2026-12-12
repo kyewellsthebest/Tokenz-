@@ -40,8 +40,8 @@ These seven root files must exist with these roles. Split helpers into further s
 ## 1. `SKILL.md`
 
 - Starts on line 1 with YAML frontmatter: `name: claude-token-floor` (must equal the directory name) and a one-sentence `description` saying what it does and when to use it.
-- Must measure **under 450 tokens including frontmatter on the newest Claude tokenizer**, by the exact method (`bench/count_tokens.py`: provider `usage` for a request carrying the file, minus an empty request). Record the model and the number in the README. An offline test enforces the bound with the estimator.
-- Addresses the scripts in the skill directory, never the current directory. Define the directory once with Claude Code's substitution variable, e.g. `` `TF` = `${CLAUDE_SKILL_DIR}` ``, then write commands as `python3 TF/sniper.py …`.
+- Must measure **under 450 tokens including frontmatter on the newest Claude tokenizer**, by the exact method (`bench/count_tokens.py`: provider `usage` for a request carrying the file, minus the same request carrying a single character, because the API rejects an empty message). Record the model and the number in the README. An offline test enforces the bound with the estimator.
+- Addresses the scripts in the skill directory, never the current directory. Define the directory, or the whole command prefix, once with Claude Code's substitution variable, e.g. `TF = ${CLAUDE_SKILL_DIR}`, then write commands as `python3 TF/sniper.py …`. The budget is tight: on the newest tokenizer that definition costs about 21 tokens and each command about 12, so spend words on rules, not formatting.
 - Rules, one imperative line each:
   - **Large files:** over 100 lines, run `sniper.py map <file>` then `sniper.py slice <file> <start>:<end>`. Read smaller files directly.
   - **Noisy commands:** run tests, builds and installs through `sniper.py exec "<command>"`. The exit code is preserved. Short commands (`git status`) run directly.
@@ -55,11 +55,11 @@ These seven root files must exist with these roles. Split helpers into further s
 
 ## 2. `sniper.py`
 
-**Circuit breaker.** Every byte sniper prints goes through one function that enforces a ceiling of 1,200 tokens by `codec.estimate_tokens` (flag `--max-tokens`, env `SNIPER_MAX_TOKENS`). Over the ceiling: cut on line boundaries, keep the head (60%) and tail (40%), put `[... N lines omitted ...]` at the cut, and end with `[TRUNCATED: <next step>]`: "use narrower slice" for `map`/`slice`, the path of the saved full output for `exec`/`web`. The truncated text itself must fit under the ceiling, including when a single line is enormous. Nothing is ever unrecoverable: `exec` and `web` always save the full output to a file.
+**Circuit breaker.** Every byte sniper prints goes through one function that enforces a ceiling of 1,200 tokens by `codec.estimate_tokens` (flag `--max-tokens`, env `SNIPER_MAX_TOKENS`). Over the ceiling: cut on line boundaries (or by characters when the output is only a few enormous lines), keep the head (60%) and tail (40%), put `[... N lines omitted ...]` at the cut, and end with `[TRUNCATED: <next step>]`: "use narrower slice" for `map`/`slice`, the path of the saved full output for `exec`/`web`. The truncated text itself must fit under the ceiling, including when a single line is enormous. Nothing is ever unrecoverable: `exec` and `web` always save the full output to a file.
 
 **`map <file>`** prints only imports, class names and function signatures with exact `[start:end]` line ranges. Python uses `ast` (and reports a syntax error with its line rather than crashing). JS/TS/TSX uses tree-sitter when installed, otherwise a built-in scanner that ignores braces inside strings, comments, regex literals and template literals; both engines must produce identical outlines on the test samples. Markdown gets its heading tree, so saved web pages can be mapped. Any other file type is refused with the `slice` command to use instead.
 
-**`slice <file> <start>:<end>`** prints the requested lines (1-based, inclusive) as `<n>|<text>`. Out-of-range bounds are clamped and reported. `--sha` appends an 8-hex fingerprint of the range.
+**`slice <file> <start>:<end>`** prints the requested lines (1-based, inclusive) as `<n>|<text>`. An end past the last line is clamped and a note gives the file's line count; a start past the last line is an error that gives the line count, since it usually means a stale `map`. `--sha` appends an 8-hex fingerprint of the range.
 
 **`exec "<command>"`**
 - Returns the wrapped command's exit code as its own (signal: 128+n; timeout: 124; not found: 127) and prints `exit=<code>` on the first line.
@@ -117,7 +117,7 @@ Pure Python, no dependencies.
 
 **Prompt caching.** Mark the static system block `cache_control: {"type": "ephemeral"}` and keep it byte-identical across batches. Estimate the prefix; if it is below the model's `cache_min_tokens` (512 on Haiku 5.5 and Sonnet 5.5, 1,024 on Sonnet 4.6, 4,096 on Haiku 4.5) say so on stderr and do not pad it. When it is cacheable, complete one batch alone before releasing the rest, because parallel first requests all miss a cache that is still being written. Report caching only from `usage.cache_read_input_tokens` and `usage.cache_creation_input_tokens`; total input is those two plus `usage.input_tokens`.
 
-**Backends.** `provider: anthropic` uses the official SDK. `provider: openai_compatible` posts to `<base_url>/chat/completions` for Groq, OpenRouter, vLLM or SGLang, maps `prompt_tokens`/`completion_tokens`, and merges the profile's `extra_body` (for example to switch reasoning off). API keys come only from the environment variable named in config and never appear in logs or error text.
+**Backends.** `provider: anthropic` uses the official SDK. `provider: openai_compatible` posts to `<base_url>/chat/completions` for Groq, OpenRouter, vLLM or SGLang, maps `prompt_tokens`/`completion_tokens`, and merges the profile's `extra_body` (for example to switch reasoning off). For `openai_compatible` the key comes only from the environment variable named in config. The Anthropic SDK client is created with no key argument, so its standard credential chain applies. No key ever appears in logs or error text.
 
 **Model tiering.** `models.worker` (default `claude-haiku-5-5`) serves every batch. `models.orchestrator` (default `claude-sonnet-5-5`) is called once, only when the job sets `"synthesize": true`, to turn the compact result table into prose (`output.synthesis_max_tokens`).
 

@@ -17,7 +17,7 @@ concurrency:
   backoff_cap_seconds: 60.0      # long enough to outlast a per-minute rate window
 
 batching:
-  batch_size: 10                 # items per call
+  batch_size: 10                 # items per call; lower it (down to 1) for weak models
   max_batch_input_tokens: 6000   # a batch closes early rather than exceed this
   max_task_input_tokens: 4000    # larger tasks are rejected, never truncated
 
@@ -37,6 +37,14 @@ interning:
 
 cache:
   warm_first: true               # run one batch alone first when the prefix is cacheable
+
+# USD per million tokens, matched by longest name prefix. Used only to report
+# cost separately from token counts (a token saved on output is worth more).
+prices:
+  claude-haiku-5-5: {input: 0.10, output: 0.50}
+  claude-haiku-4-5: {input: 1.00, output: 5.00}
+  claude-sonnet-5-5: {input: 2.00, output: 10.00}
+  claude-sonnet-4-6: {input: 3.00, output: 15.00}
 
 # Per-model request shape, matched by longest name prefix.
 #   prefill           the model accepts a trailing assistant message ({ or [ is prefilled)

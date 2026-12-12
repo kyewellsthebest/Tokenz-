@@ -1,6 +1,8 @@
 """Async fan-out engine for multi-criteria boolean checks.
 
     python swarm.py tasks.json [--out results.json] [--config config.yaml]
+    python swarm.py tasks.json --dry-run        # plan and estimate, no API call
+    python swarm.py tasks.json --resume done.jsonl
     python swarm.py --demo
 
 Each worker is one stateless, tool-free, single-turn call. Tasks are
@@ -11,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import random
 import sys
@@ -55,13 +58,23 @@ def load_config(path: Path | str = DEFAULT_CONFIG) -> dict[str, Any]:
     return config
 
 
-def model_profile(config: dict[str, Any], model: str) -> dict[str, Any]:
-    """Capabilities for ``model``: longest matching prefix, else ``default``."""
-    profiles = config.get("model_profiles") or {}
-    matches = [name for name in profiles if name != "default" and model.startswith(name)]
+def by_prefix(table: dict[str, Any] | None, model: str) -> dict[str, Any]:
+    """The entry of ``table`` whose key is the longest prefix of ``model``, else ``default``."""
+    table = table or {}
+    matches = [name for name in table if name != "default" and model.startswith(name)]
     if matches:
-        return dict(profiles[max(matches, key=len)] or {})
-    return dict(profiles.get("default") or {})
+        return dict(table[max(matches, key=len)] or {})
+    return dict(table.get("default") or {})
+
+
+def model_profile(config: dict[str, Any], model: str) -> dict[str, Any]:
+    """Request shape for ``model`` from ``model_profiles``."""
+    return by_prefix(config.get("model_profiles"), model)
+
+
+def model_price(config: dict[str, Any], model: str) -> dict[str, Any]:
+    """USD per million tokens for ``model`` from ``prices`` ({} when unlisted)."""
+    return by_prefix(config.get("prices"), model)
 
 
 @dataclass(frozen=True)
@@ -164,6 +177,7 @@ class JobResult:
     synthesis_usage: Usage = field(default_factory=Usage)
     tasks: int = 0
     unique: int = 0
+    resumed: int = 0  # distinct inputs answered from the --resume file, not sent
     synthesis: str = ""
 
     def flags(self) -> dict[str, dict[str, bool]]:
@@ -183,12 +197,80 @@ class JobResult:
             "usage": {"calls": usage.calls, "in": usage.input_tokens,
                       "out": usage.output_tokens, "cached": usage.cache_read_tokens,
                       "retries": usage.retries},
+            "errors": self.errors,
         }
-        if self.errors:
-            out["errors"] = self.errors
+        if self.resumed:
+            out["resumed"] = self.resumed
         if self.synthesis:
             out["synthesis"] = self.synthesis
         return out
+
+
+class Ledger:
+    """Append-only JSONL file of finished dedup keys, for ``--resume``.
+
+    One line per distinct input that was answered: the job fingerprint, the
+    input's dedup key and its mask. Failures are never written, so they are
+    retried on the next run. Lines of other jobs in the same file are ignored.
+    """
+
+    def __init__(self, path: Path | str, job: Job, config: dict[str, Any]):
+        self.path = Path(path)
+        identity = [job.instruction, job.labels, job.context,
+                    config["models"]["worker"], config["output"]["encoding"]]
+        self.job = hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()[:16]
+
+    def load(self) -> dict[str, int]:
+        """Masks already recorded for this job, by dedup key."""
+        done: dict[str, int] = {}
+        if not self.path.exists():
+            return done
+        for line in self.path.read_text(encoding="utf-8").splitlines():
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue  # a line cut short by the interruption
+            if isinstance(entry, dict) and entry.get("job") == self.job \
+                    and isinstance(entry.get("mask"), int):
+                done[str(entry.get("key"))] = entry["mask"]
+        return done
+
+    def record(self, key: str, mask: int) -> None:
+        with open(self.path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"job": self.job, "key": key, "mask": mask},
+                                    separators=(",", ":")) + "\n")
+
+
+@dataclass
+class Plan:
+    """What a run will send, worked out before any call is made."""
+
+    static: str
+    accepted: list[tuple[str, str]]          # (task id, input) under the size ceiling
+    rejected: dict[str, str]                 # task id -> reason
+    dedup: codec.DedupPlan
+    keys: list[str]                          # dedup key of each distinct input
+    done: dict[int, int]                     # distinct-input index -> mask from the ledger
+    groups: list[list[int]]                  # batches of distinct-input indexes to send
+    prefix_tokens: int
+    cache_min_tokens: int | None
+
+    @property
+    def cacheable(self) -> bool:
+        return bool(self.cache_min_tokens) and self.prefix_tokens >= self.cache_min_tokens
+
+    def cache_note(self, model: str) -> str:
+        if not self.cache_min_tokens:
+            return f"prompt caching: no cache_min_tokens in the profile of {model}"
+        if self.cacheable:
+            return (f"prompt caching: prefix ~{self.prefix_tokens} tokens reaches the "
+                    f"{self.cache_min_tokens}-token minimum of {model}")
+        return (f"prompt caching: prefix ~{self.prefix_tokens} tokens is below the "
+                f"{self.cache_min_tokens}-token minimum of {model}; nothing will be cached")
+
+
+def _stderr(message: str) -> None:
+    print(message, file=sys.stderr)
 
 
 Sleep = Callable[[float], Awaitable[None]]
@@ -197,11 +279,13 @@ Sleep = Callable[[float], Awaitable[None]]
 class Swarm:
     """Runs one :class:`Job` against a :class:`Transport`."""
 
-    def __init__(self, config: dict[str, Any], transport: Transport, *,
+    def __init__(self, config: dict[str, Any], transport: Transport | None, *,
                  sleep: Sleep = asyncio.sleep, rng: random.Random | None = None,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic,
+                 log: Callable[[str], None] = _stderr):
         self.config = config
         self.transport = transport
+        self._log = log
         self._sleep = sleep
         self._clock = clock
         self._rng = rng or random.Random()
@@ -309,50 +393,89 @@ class Swarm:
 
     # -- whole job ---------------------------------------------------------- #
 
-    async def run(self, job: Job) -> JobResult:
+    def plan(self, job: Job, ledger: Ledger | None = None) -> Plan:
+        """Apply the size ceiling, dedup, the resume ledger and batching. No call is made."""
         cfg = self.config
         model = cfg["models"]["worker"]
-        result = JobResult(labels=job.labels, tasks=len(job.tasks))
         ceiling = cfg["batching"]["max_task_input_tokens"]
-
         accepted: list[tuple[str, str]] = []
+        rejected: dict[str, str] = {}
         for task_id, text in job.tasks:
             size = codec.estimate_tokens(text)
             if size > ceiling:
-                result.errors[task_id] = f"input ~{size} tokens exceeds ceiling {ceiling}"
+                rejected[task_id] = f"input ~{size} tokens exceeds ceiling {ceiling}"
             else:
                 accepted.append((task_id, text))
-        if not accepted:
-            return result
-
         if cfg["dedup"]:
-            plan = codec.dedupe(accepted)
+            dedup = codec.dedupe(accepted)
         else:
-            plan = codec.DedupPlan([codec.canonicalize(t) for _, t in accepted],
-                                   [[tid] for tid, _ in accepted])
-        result.unique = len(plan.unique)
-
+            dedup = codec.DedupPlan([codec.canonicalize(t) for _, t in accepted],
+                                    [[tid] for tid, _ in accepted])
+        keys = [codec.payload_hash(text) for text in dedup.unique]
+        recorded = ledger.load() if ledger else {}
+        done = {i: recorded[key] for i, key in enumerate(keys)
+                if key in recorded and 0 <= recorded[key] < 1 << len(job.labels)}
+        todo = [i for i in range(len(keys)) if i not in done]
+        groups = [[todo[j] for j in group] for group in codec.chunk(
+            [dedup.unique[i] for i in todo], cfg["batching"]["batch_size"],
+            cfg["batching"]["max_batch_input_tokens"])] if todo else []
         static = static_prefix(job, cfg)
-        groups = codec.chunk(plan.unique, cfg["batching"]["batch_size"],
-                             cfg["batching"]["max_batch_input_tokens"])
+        return Plan(static, accepted, rejected, dedup, keys, done, groups,
+                    codec.estimate_tokens(static),
+                    model_profile(cfg, model).get("cache_min_tokens"))
 
-        async def run_group(group: list[int]) -> list[int | str]:
-            return await self._solve(static, [plan.unique[i] for i in group],
-                                     model, job.labels, result.usage)
+    def estimate(self, job: Job, ledger: Ledger | None = None) -> dict[str, Any]:
+        """The ``--dry-run`` report: what would be sent, sized with the estimator."""
+        plan = self.plan(job, ledger)
+        model = self.config["models"]["worker"]
+        requests = [self.request(plan.static, [plan.dedup.unique[i] for i in group],
+                                 model, job.labels) for group in plan.groups]
+        return {
+            "dry_run": True,
+            "tasks": len(job.tasks),
+            "unique": len(plan.keys),
+            "resumed": len(plan.done),
+            "rejected": len(plan.rejected),
+            "batches": len(requests),
+            "estimated_in": sum(codec.estimate_tokens(r.static) + codec.estimate_tokens(r.user)
+                                for r in requests),
+            "estimated_out_max": sum(r.max_tokens for r in requests),
+            "cache": plan.cache_note(model),
+        }
 
-        answers: list[int | str] = [""] * len(plan.unique)
-        pending = groups
-        if self._should_warm(static, model) and len(groups) > 1:
-            # A cache entry is readable only after the first response starts.
-            for i, value in zip(groups[0], await run_group(groups[0])):
-                answers[i] = value
-            pending = groups[1:]
-        for group, values in zip(pending, await asyncio.gather(*map(run_group, pending))):
+    async def run(self, job: Job, ledger: Ledger | None = None) -> JobResult:
+        cfg = self.config
+        model = cfg["models"]["worker"]
+        plan = self.plan(job, ledger)
+        result = JobResult(labels=job.labels, tasks=len(job.tasks),
+                           unique=len(plan.keys), resumed=len(plan.done))
+        result.errors.update(plan.rejected)
+        if not plan.accepted:
+            return result
+        if plan.groups and plan.cache_min_tokens and not plan.cacheable:
+            self._log(plan.cache_note(model))
+
+        answers: list[int | str] = [""] * len(plan.keys)
+        for i, mask in plan.done.items():
+            answers[i] = mask
+
+        async def run_group(group: list[int]) -> None:
+            values = await self._solve(plan.static, [plan.dedup.unique[i] for i in group],
+                                       model, job.labels, result.usage)
             for i, value in zip(group, values):
                 answers[i] = value
+                if ledger and isinstance(value, int):
+                    ledger.record(plan.keys[i], value)  # failures stay unrecorded
 
-        fanned = plan.fan_out(answers)
-        for task_id, _ in accepted:  # report in the order the job listed its tasks
+        pending = plan.groups
+        if cfg["cache"]["warm_first"] and plan.cacheable and len(pending) > 1:
+            # A cache entry is readable only after the first response starts.
+            await run_group(pending[0])
+            pending = pending[1:]
+        await asyncio.gather(*map(run_group, pending))
+
+        fanned = plan.dedup.fan_out(answers)
+        for task_id, _ in plan.accepted:  # report in the order the job listed its tasks
             answer = fanned[task_id]
             if isinstance(answer, int):
                 result.masks[task_id] = answer
@@ -361,12 +484,6 @@ class Swarm:
         if job.synthesize and result.masks:
             result.synthesis = await self._synthesize(job, result)
         return result
-
-    def _should_warm(self, static: str, model: str) -> bool:
-        """Warm the cache only when the prefix is long enough to be cached."""
-        minimum = model_profile(self.config, model).get("cache_min_tokens")
-        return bool(self.config["cache"]["warm_first"] and minimum
-                    and codec.estimate_tokens(static) >= minimum)
 
     async def _synthesize(self, job: Job, result: JobResult) -> str:
         cfg = self.config
@@ -398,8 +515,9 @@ def make_transport(config: dict[str, Any]) -> Transport:
     raise JobError(f"unknown provider {provider!r} (anthropic | openai_compatible)")
 
 
-async def run_job(job: Job, config: dict[str, Any], transport: Transport | None = None) -> JobResult:
-    return await Swarm(config, transport or make_transport(config)).run(job)
+async def run_job(job: Job, config: dict[str, Any], transport: Transport | None = None,
+                  ledger: Ledger | None = None) -> JobResult:
+    return await Swarm(config, transport or make_transport(config)).run(job, ledger)
 
 
 # --------------------------------------------------------------------------- #
@@ -412,6 +530,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("tasks", nargs="?", help="path to tasks.json")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG))
     parser.add_argument("--out", help="write full per-task results to this JSON file")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="print tasks, unique inputs, batches and estimated tokens; no API call")
+    parser.add_argument("--resume", metavar="FILE",
+                        help="append finished inputs to FILE and skip the ones already in it")
     parser.add_argument("--demo", action="store_true",
                         help="offline simulation of 100 audit tasks; needs no API key")
     args = parser.parse_args(argv)
@@ -425,7 +547,11 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("give a tasks.json path or --demo")
         with open(args.tasks, encoding="utf-8") as handle:
             job = parse_job(json.load(handle))
-        result = asyncio.run(run_job(job, config))
+        ledger = Ledger(args.resume, job, config) if args.resume else None
+        if args.dry_run:
+            print(json.dumps(Swarm(config, None).estimate(job, ledger), separators=(",", ":")))
+            return 0
+        result = asyncio.run(run_job(job, config, None, ledger))
     except (JobError, OSError, json.JSONDecodeError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

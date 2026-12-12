@@ -202,6 +202,8 @@ def cmd_slice(path: str, spec: str, with_digest: bool = False) -> str:
         raise SniperError(f"{path} has {len(lines)} lines; {spec} is past the end")
     chosen = lines[start - 1:end]
     out = [f"{start + i}|{line.rstrip(chr(10)).rstrip(chr(13))}" for i, line in enumerate(chosen)]
+    if end > len(lines):
+        out.append(f"[end clamped: {path} has {len(lines)} lines]")
     if with_digest:
         out.append(f"sha={range_digest(chosen)} {start}:{start + len(chosen) - 1}")
     return "\n".join(out)

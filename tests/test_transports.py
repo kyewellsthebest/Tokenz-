@@ -87,6 +87,7 @@ def test_anthropic_reads_text_blocks_by_type_and_cache_usage():
     reply = run(AnthropicTransport(client).complete(REQUEST))
     assert reply.text == '{"0":[]'
     assert reply.cache_read_tokens == 900 and reply.cache_write_tokens == 30
+    assert reply.input_tokens == 120 + 900 + 30    # total input = uncached + read + written
 
 
 @pytest.mark.parametrize("stop_reason,field", [("max_tokens", "truncated"), ("refusal", "refused")])

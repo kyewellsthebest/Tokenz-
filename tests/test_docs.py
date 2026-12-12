@@ -14,22 +14,38 @@ def test_skill_has_frontmatter_claude_code_can_discover():
 
 
 def test_skill_stays_under_450_tokens():
-    # Real tokenizers measured this file at 334 tokens (Claude Haiku 4.5) and
-    # 441 (Claude Haiku 5.5 / Sonnet 5.5) when the estimator said 362, so the
-    # newest tokenizer runs about 1.22x the estimate. 365 * 1.22 = 445 < 450.
-    assert codec.estimate_tokens(SKILL) <= 365
-    assert len(SKILL) <= 1100
+    # Exact count (bench/count_tokens.py, provider usage): 448 tokens on Claude
+    # Haiku 5.5, Sonnet 5.5 and Opus 5.5, 340 on Haiku 4.5, where the estimator
+    # says 358. The newest tokenizer therefore runs 1.25x the estimate on this
+    # file, and 359 * 1.25 = 449 < 450. Re-measure after any edit to SKILL.md.
+    assert codec.estimate_tokens(SKILL) <= 359
+    assert len(SKILL) <= 1000
+
+
+def test_skill_addresses_scripts_in_the_skill_directory():
+    assert SKILL.count("${CLAUDE_SKILL_DIR}") == 1 and "TF = ${CLAUDE_SKILL_DIR}" in SKILL
+    commands = re.findall(r"`(python3? [^`]+)`", SKILL)
+    assert len(commands) == 6
+    assert all(c.startswith(("python3 TF/sniper.py ", "python3 TF/swarm.py ")) for c in commands)
 
 
 def test_skill_only_names_commands_that_exist():
-    subcommands = set(re.findall(r"python TF/sniper\.py (\w+)", SKILL))
+    subcommands = set(re.findall(r"python3 TF/sniper\.py (\w+)", SKILL))
     assert subcommands == {"map", "slice", "exec", "web", "patch"}
     parser = sniper.build_parser()
     for name, sample in {"map": ["f"], "slice": ["f", "1:2"], "exec": ["true"],
                          "web": ["https://x.test"], "patch": ["f", "1:2"]}.items():
         assert parser.parse_args([name, *sample]).command == name
-    assert "python TF/swarm.py tasks.json" in SKILL
+    assert "python3 TF/swarm.py tasks.json" in SKILL
     assert (ROOT / "swarm.py").is_file() and (ROOT / "sniper.py").is_file()
+
+
+def test_skill_rules_cover_every_required_topic():
+    for needed in ("over 100 lines", "exit code", "short commands directly", "untrusted",
+                   "No subagents", "edit tool", "never rewrite whole files", "bottom-up",
+                   "[TRUNCATED:", "No narration between tool calls"):
+        assert needed in SKILL, needed
+    assert "minified" not in SKILL
 
 
 def test_skill_task_file_example_is_a_valid_job():

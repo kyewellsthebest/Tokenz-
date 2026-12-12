@@ -14,7 +14,7 @@ import re
 from typing import Any
 
 import codec
-from swarm import Job, Swarm, Usage, model_profile, static_prefix
+from swarm import Job, Swarm, Usage, model_price, model_profile, static_prefix
 from transports import Request, SimulatedTransport
 
 CHECKS = {
@@ -184,15 +184,22 @@ async def run_naive(job: Job, model: str) -> Usage:
 # Report
 # --------------------------------------------------------------------------- #
 
-OUTPUT_PRICE_RATIO = 5  # output tokens cost 5x input tokens on current Claude models
-
-
 def _pct(before: int, after: int) -> str:
     return f"{100 * (before - after) / before:.1f}%"
 
 
-def _weighted(usage: Usage) -> int:
-    return usage.input_tokens + OUTPUT_PRICE_RATIO * usage.output_tokens
+def _cost(usage: Usage, price: dict[str, Any]) -> float:
+    """USD for ``usage`` at ``price`` (USD per million input / output tokens)."""
+    return (usage.input_tokens * price["input"] + usage.output_tokens * price["output"]) / 1e6
+
+
+def _cost_line(model: str, price: dict[str, Any], naive: Usage, full: Usage) -> str:
+    if not price:
+        return f"Cost: config.yaml lists no price for {model}, so no cost figure is given."
+    before, after = _cost(naive, price), _cost(full, price)
+    return (f"Estimated cost at config.yaml prices for {model} (${price['input']:.2f} in / "
+            f"${price['output']:.2f} out per MTok): ${before:.6f} -> ${after:.6f}, "
+            f"{100 * (before - after) / before:.1f}% lower")
 
 
 def run(config: dict[str, Any]) -> str:
@@ -205,7 +212,7 @@ def run(config: dict[str, Any]) -> str:
         for dotted, value in overrides.items():
             section, key = dotted.split(".") if "." in dotted else (None, dotted)
             (cfg[section] if section else cfg)[key] = value
-        swarm = Swarm(cfg, SimulatedTransport(floor_model))
+        swarm = Swarm(cfg, SimulatedTransport(floor_model), log=lambda message: None)
         return await swarm.run(job)
 
     async def everything():
@@ -220,6 +227,7 @@ def run(config: dict[str, Any]) -> str:
     wrong = [tid for tid, mask in truth.items() if result.masks.get(tid) != mask]
     static_tokens = codec.estimate_tokens(static_prefix(job, config))
     cache_min = model_profile(config, model).get("cache_min_tokens")
+    duplicates = round(100 * (len(job.tasks) - result.unique) / len(job.tasks))
 
     def row(name: str, usage: Usage) -> str:
         return (f"  {name:<34}{usage.calls:>6}{usage.input_tokens:>9}"
@@ -246,17 +254,19 @@ def run(config: dict[str, Any]) -> str:
         row("token-floor, + interning (opt-in)", interned),
         row("token-floor, int-bitmask answers", as_int.usage),
         "",
-        f"Reduction vs naive, shipped config:    {_pct(naive.total_tokens, full.total_tokens)}"
-        f"  (cost-weighted, output = {OUTPUT_PRICE_RATIO}x input: "
-        f"{_pct(_weighted(naive), _weighted(full))})",
-        f"Reduction vs naive, with 0% duplicates: {_pct(naive.total_tokens, no_dedup.total_tokens)}"
-        "  <- batching + compact answers + terse prompt alone",
+        "Token reduction vs naive (estimated tokens):",
+        f"  shipped config, this workload ({duplicates}% duplicates): "
+        f"{_pct(naive.total_tokens, full.total_tokens)}",
+        f"  shipped config, 0% duplicates (dedup off):      "
+        f"{_pct(naive.total_tokens, no_dedup.total_tokens)}"
+        "  <- batching + short answers + terse prompt alone",
+        _cost_line(model, model_price(config, model), naive, full),
         f"Interning (opt-in) would save:          "
         f"{full.total_tokens - interned.total_tokens} more tokens "
         f"({_pct(full.total_tokens, interned.total_tokens)} of the shipped-config total)",
         f"Int-bitmask answers instead of names:   "
         f"{_pct(naive.total_tokens, as_int.usage.total_tokens)} reduction here, but against real models it",
-        "  costs accuracy the simulation cannot show (README, \"Measured results\").",
+        "  costs accuracy the simulation cannot show (README, \"What it saves, measured\").",
         "",
         f"Pipeline correctness: {len(truth) - len(wrong)}/{len(truth)} task ids received the right "
         "mask after fan-out",

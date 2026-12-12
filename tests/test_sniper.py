@@ -153,7 +153,9 @@ def test_slice_returns_only_requested_lines_numbered(ten):
 
 
 def test_slice_clamps_end_to_eof(ten):
-    assert sniper.cmd_slice(str(ten), "9:500") == "9|line9\n10|line10"
+    out = sniper.cmd_slice(str(ten), "9:500")
+    assert out == f"9|line9\n10|line10\n[end clamped: {ten} has 10 lines]"
+    assert "clamped" not in sniper.cmd_slice(str(ten), "9:10")
 
 
 @pytest.mark.parametrize("spec,reason", [
