@@ -14,6 +14,7 @@ import asyncio
 import json
 import random
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -114,24 +115,14 @@ def parse_job(data: Any) -> Job:
 def static_prefix(job: Job, config: dict[str, Any]) -> str:
     """The byte-stable system text every worker shares (the cacheable part)."""
     encoding = config["output"]["encoding"]
-    parts = [
-        job.instruction,
-        codec.bitmask_legend(job.labels, encoding),
-        "Items are numbered from 0. Reply with only a JSON array holding one "
-        "answer per item, in order. No prose.",
-    ]
+    parts = [job.instruction, "Items are numbered from 0.",
+             codec.answer_format(job.labels, encoding)]
     if config["interning"]["enabled"]:
-        parts.append("An @n, $n, ~n or %n token is an alias; aliases are defined "
-                     "at the top of the message.")
+        parts.append("A message may start with an Aliases list: each @n, $n, ~n or %n "
+                     "token stands for the string listed there. Aliases are not items.")
     if job.context:
         parts.append("Context:\n" + job.context)
     return "\n".join(parts)
-
-
-def worker_max_tokens(items: int, config: dict[str, Any]) -> int:
-    """Hard output ceiling for a batch of ``items`` answers."""
-    out = config["output"]
-    return items * out["tokens_per_item"] + out["tokens_overhead"]
 
 
 # --------------------------------------------------------------------------- #
@@ -150,6 +141,7 @@ class Usage:
     output_tokens: int = 0
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
+    problems: list[str] = field(default_factory=list)  # replies that were rejected
 
     def add(self, reply: Reply) -> None:
         self.calls += 1
@@ -206,11 +198,14 @@ class Swarm:
     """Runs one :class:`Job` against a :class:`Transport`."""
 
     def __init__(self, config: dict[str, Any], transport: Transport, *,
-                 sleep: Sleep = asyncio.sleep, rng: random.Random | None = None):
+                 sleep: Sleep = asyncio.sleep, rng: random.Random | None = None,
+                 clock: Callable[[], float] = time.monotonic):
         self.config = config
         self.transport = transport
         self._sleep = sleep
+        self._clock = clock
         self._rng = rng or random.Random()
+        self._resume_at = 0.0  # shared cooldown: no call starts before this time
         limits = config["concurrency"]
         self._semaphore = asyncio.Semaphore(limits["max_in_flight"])
         self._max_retries = limits["max_retries"]
@@ -224,9 +219,17 @@ class Swarm:
         bound = min(self._backoff_cap, self._backoff_base * 2 ** attempt)
         return max(self._rng.uniform(0, bound), retry_after or 0.0)
 
-    async def _call(self, request: Request, usage: Usage) -> Reply:
+    async def call(self, request: Request, usage: Usage) -> Reply:
+        """One transport call under the semaphore, retried with backoff.
+
+        A 429 also sets a cooldown shared by every worker, so queued calls
+        wait out the rate-limit window instead of each burning a retry on it.
+        """
         attempt = 0
         while True:
+            wait = self._resume_at - self._clock()
+            if wait > 0:
+                await self._sleep(wait)
             try:
                 async with self._semaphore:
                     reply = await self.transport.complete(request)
@@ -234,7 +237,10 @@ class Swarm:
                 if not exc.retryable or attempt >= self._max_retries:
                     raise
                 usage.retries += 1
-                await self._sleep(self._backoff(attempt, exc.retry_after))
+                delay = self._backoff(attempt, exc.retry_after)
+                if exc.status == 429:
+                    self._resume_at = max(self._resume_at, self._clock() + delay)
+                await self._sleep(delay)
                 attempt += 1
                 continue
             usage.add(reply)
@@ -242,35 +248,41 @@ class Swarm:
 
     # -- batches ------------------------------------------------------------ #
 
-    def _request(self, static: str, inputs: list[str], model: str) -> Request:
+    def request(self, static: str, inputs: list[str], model: str,
+                labels: list[str]) -> Request:
+        """Build the single-turn request for one batch of inputs."""
         cfg = self.config
-        table = (codec.intern(inputs, legend=cfg["interning"]["legend"])
-                 if cfg["interning"]["enabled"] else codec.InternTable(list(inputs)))
+        interning = cfg["interning"]
+        table = (codec.intern(inputs, legend=interning["legend"],
+                              identifiers=interning["identifiers"])
+                 if interning["enabled"] else codec.InternTable(list(inputs)))
         body = codec.pack_batch(table.texts)
-        if table.symbols and cfg["interning"]["legend"]:
-            body = table.legend() + "\n" + body
+        if table.symbols and interning["legend"]:
+            body = f"Aliases:\n{table.legend()}\nItems:\n{body}"
         out = cfg["output"]
+        prefill, stop = codec.ENCODINGS[out["encoding"]]
         return Request(
             model=model,
             static=static,
             user=body,
-            max_tokens=worker_max_tokens(len(inputs), cfg),
-            stop=tuple(out["stop"]),
-            prefill=out["prefill"],
+            max_tokens=codec.answer_budget(len(inputs), labels, out["encoding"],
+                                           out["max_tokens_margin"]),
+            stop=(stop,),
+            prefill=prefill,
             profile=model_profile(cfg, model),
         )
 
     async def _solve(self, static: str, inputs: list[str], model: str,
-                     labels: int, usage: Usage) -> list[int | str]:
+                     labels: list[str], usage: Usage) -> list[int | str]:
         """Answer ``inputs``; each slot is a mask or an error string.
 
         A reply that is truncated, refused, or has the wrong shape is never
         trusted positionally: the batch is split in half and retried until
         the offending item is isolated.
         """
-        request = self._request(static, inputs, model)
+        request = self.request(static, inputs, model, labels)
         try:
-            reply = await self._call(request, usage)
+            reply = await self.call(request, usage)
         except TransportError as exc:
             return [f"transport: {exc}"[:200]] * len(inputs)
         problem = ""
@@ -284,6 +296,7 @@ class Swarm:
                     reply.text, len(inputs), labels, self.config["output"]["encoding"]))
             except codec.AnswerError as exc:
                 problem = str(exc)
+        usage.problems.append(problem)
         if len(inputs) == 1:
             return [problem]
         usage.splits += 1
@@ -325,7 +338,7 @@ class Swarm:
 
         async def run_group(group: list[int]) -> list[int | str]:
             return await self._solve(static, [plan.unique[i] for i in group],
-                                     model, len(job.labels), result.usage)
+                                     model, job.labels, result.usage)
 
         answers: list[int | str] = [""] * len(plan.unique)
         pending = groups
@@ -338,7 +351,9 @@ class Swarm:
             for i, value in zip(group, values):
                 answers[i] = value
 
-        for task_id, answer in plan.fan_out(answers).items():
+        fanned = plan.fan_out(answers)
+        for task_id, _ in accepted:  # report in the order the job listed its tasks
+            answer = fanned[task_id]
             if isinstance(answer, int):
                 result.masks[task_id] = answer
             else:
@@ -366,7 +381,7 @@ class Swarm:
             profile=model_profile(cfg, model),
         )
         try:
-            reply = await self._call(request, result.synthesis_usage)
+            reply = await self.call(request, result.synthesis_usage)
         except TransportError as exc:
             return f"[synthesis failed: {exc}]"[:200]
         return reply.text.strip()

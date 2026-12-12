@@ -5,6 +5,7 @@ Pure standard library. Every function here is deterministic and offline.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
 import unicodedata
@@ -127,11 +128,9 @@ def dedupe(tasks: Iterable[tuple[str, str]]) -> DedupPlan:
 # Symbol and path interning
 # --------------------------------------------------------------------------- #
 
-_SYMBOL = re.compile(
-    r"https?://[^\s\"'<>)\]]+"            # URLs
-    r"|(?:[A-Za-z]:)?(?:[/\\][\w.\-]+){3,}"  # file paths, three or more segments
-    r"|[A-Za-z_][A-Za-z0-9_]{15,}"        # long identifiers
-)
+_PATHS = r"https?://[^\s\"'<>)\]]+|(?:[A-Za-z]:)?(?:[/\\][\w.\-]+){3,}"
+_SYMBOL = re.compile(_PATHS)
+_SYMBOL_WITH_IDENTIFIERS = re.compile(_PATHS + r"|[A-Za-z_][A-Za-z0-9_]{15,}")
 _SIGILS = ("@", "$", "~", "%")
 
 
@@ -161,8 +160,13 @@ class InternTable:
         return pattern.sub(restore, text)
 
 
-def intern(texts: Sequence[str], *, legend: bool = True, min_count: int = 2) -> InternTable:
-    """Replace repeated long paths, URLs and identifiers with ``@0``, ``@1``...
+def intern(texts: Sequence[str], *, legend: bool = True, identifiers: bool = False,
+           min_count: int = 2) -> InternTable:
+    """Replace repeated URLs and file paths with ``@0``, ``@1``...
+
+    ``identifiers=True`` also interns identifiers of 16+ characters. That is
+    off by default because an identifier is often the evidence a check looks
+    for (a secret literal, a function name).
 
     A symbol is interned only when doing so saves tokens by the estimator:
     ``count * (cost(symbol) - cost(placeholder))`` must exceed what the legend
@@ -175,7 +179,8 @@ def intern(texts: Sequence[str], *, legend: bool = True, min_count: int = 2) -> 
     if sigil is None:
         return InternTable(list(texts))
 
-    counts = Counter(_SYMBOL.findall(joined))
+    pattern = _SYMBOL_WITH_IDENTIFIERS if identifiers else _SYMBOL
+    counts = Counter(pattern.findall(joined))
     candidates = sorted(
         (s for s, c in counts.items() if c >= min_count),
         key=lambda s: (-counts[s] * len(s), s),
@@ -195,8 +200,8 @@ def intern(texts: Sequence[str], *, legend: bool = True, min_count: int = 2) -> 
 
     lookup = {s: f"{sigil}{i}" for i, s in enumerate(chosen)}
     # Longest first so a path is never clobbered by an identifier inside it.
-    pattern = re.compile("|".join(re.escape(s) for s in sorted(chosen, key=len, reverse=True)))
-    rewritten = [pattern.sub(lambda m: lookup[m.group(0)], t) for t in texts]
+    replace = re.compile("|".join(re.escape(s) for s in sorted(chosen, key=len, reverse=True)))
+    rewritten = [replace.sub(lambda m: lookup[m.group(0)], t) for t in texts]
     return InternTable(rewritten, chosen, sigil, saved)
 
 
@@ -248,34 +253,99 @@ class AnswerError(ValueError):
     """The model's reply could not be mapped onto the batch it was given."""
 
 
-def parse_answers(text: str, expected: int, labels: int, encoding: str = "int") -> list[int]:
+ENCODINGS = {
+    # encoding: (assistant prefill, stop sequence)
+    "names": ("{", "}"),
+    "int": ("[", "]"),
+}
+
+
+def answer_format(labels: Sequence[str], encoding: str = "names") -> str:
+    """The instruction that tells a worker how to encode a batch of answers.
+
+    ``names``: a JSON object mapping each item number to the names of its
+    true checks. The model only classifies; the bitmask is built locally.
+    ``int``: one 0-255 integer per item, the sum of the true checks' weights.
+    Shortest reply, but the model has to classify and add in a single token,
+    which measurably costs accuracy (see README, "Measured results").
+    """
+    _check_labels(labels)
+    if encoding == "names":
+        return (
+            "For each item list the names of the checks that are true. Reply with "
+            "only a minified JSON object mapping item number to that list, e.g. "
+            f"{{\"0\":[\"{labels[0]}\"],\"1\":[]}}. No prose."
+        )
+    if encoding == "int":
+        weights = ", ".join(f"{1 << i}={label}" for i, label in enumerate(labels))
+        return (
+            f"For each item add up the values of the checks that are true: {weights}. "
+            "Reply with only a JSON array of integers, one per item in order, "
+            "e.g. [5,0]. No prose."
+        )
+    raise ValueError(f"unknown encoding {encoding!r} (names | int)")
+
+
+def answer_budget(items: int, labels: Sequence[str], encoding: str = "names",
+                  margin: float = 1.5) -> int:
+    """Hard ``max_tokens`` for a batch: the worst-case reply times ``margin``.
+
+    ``int`` uses six tokens per item (three digits, a comma, a space, slack).
+    ``names`` is sized for every check being true on every item.
+    """
+    if encoding == "int":
+        return items * 6 + 4
+    worst = ",".join(f'"{i}":{list(labels)}' for i in range(items))
+    return math.ceil(estimate_tokens(worst) * margin) + 8
+
+
+def _strip_fences(text: str) -> str:
+    return re.sub(r"```[a-zA-Z]*", "", text).strip()
+
+
+def parse_answers(text: str, expected: int, labels: Sequence[str],
+                  encoding: str = "names") -> list[int]:
     """Parse a model reply into ``expected`` bitmask integers.
 
-    Accepts a JSON-style array with or without its brackets (a prefilled
-    ``[`` and a ``]`` stop sequence both remove them) and ignores code fences
-    or stray whitespace. Raises :class:`AnswerError` when the count is wrong
-    or a value cannot be a mask over ``labels`` flags.
+    The reply may lack its opening bracket (assistant prefill) or its closing
+    one (stop sequence) and may be wrapped in a code fence. Raises
+    :class:`AnswerError` when an item is missing or extra, a check name is
+    unknown, or a value cannot be a mask over ``labels``.
     """
-    body = text.strip()
-    if "[" in body:
-        body = body.split("[", 1)[1]
-    body = body.split("]", 1)[0]
-    tokens = [t.strip().strip("\"'`") for t in re.split(r"[,\s]+", body) if t.strip()]
-    if len(tokens) != expected:
-        raise AnswerError(f"expected {expected} answers, got {len(tokens)}: {text[:80]!r}")
+    body = _strip_fences(text)
+    if encoding == "int":
+        if "[" in body:
+            body = body.split("[", 1)[1]
+        body = body.split("]", 1)[0]
+        tokens = [t for t in re.split(r"[,\s]+", body) if t]
+        if len(tokens) != expected:
+            raise AnswerError(f"expected {expected} answers, got {len(tokens)}: {text[:80]!r}")
+        values = []
+        for token in tokens:
+            if not token.isdigit() or int(token) >= 1 << len(labels):
+                raise AnswerError(f"not a mask over {len(labels)} checks: {token!r}")
+            values.append(int(token))
+        return values
+
+    if not body.startswith("{"):
+        body = "{" + body
+    if not body.endswith("}"):
+        body += "}"
+    try:
+        data = json.loads(body)
+    except ValueError as exc:
+        shown = text if len(text) <= 120 else f"{text[:60]} ... {text[-60:]}"
+        raise AnswerError(f"reply is not a JSON object: {shown!r}") from exc
+    wanted = {str(i) for i in range(expected)}
+    if not isinstance(data, dict) or set(data) != wanted:
+        got = sorted(data) if isinstance(data, dict) else type(data).__name__
+        raise AnswerError(f"expected items 0..{expected - 1}, got {got}")
     values = []
-    for token in tokens:
-        if encoding == "bits":
-            if len(token) != labels or set(token) - {"0", "1"}:
-                raise AnswerError(f"not a {labels}-digit bit string: {token!r}")
-            value = sum(1 << i for i, ch in enumerate(token) if ch == "1")
-        else:
-            if not token.isdigit():
-                raise AnswerError(f"not an integer: {token!r}")
-            value = int(token)
-            if value >= 1 << labels:
-                raise AnswerError(f"{value} is out of range for {labels} flags")
-        values.append(value)
+    for i in range(expected):
+        names = data[str(i)]
+        if not isinstance(names, list) or set(map(str, names)) - set(labels):
+            raise AnswerError(f"item {i}: unknown check in {names!r}")
+        values.append(sum(1 << labels.index(str(name)) for name in set(map(str, names))))
     return values
 
 
@@ -311,16 +381,3 @@ def decode_bitmask(val: int, labels: list[str]) -> dict:
     if not 0 <= val < 1 << len(labels):
         raise ValueError(f"{val} is out of range for {len(labels)} flags")
     return {label: bool(val >> i & 1) for i, label in enumerate(labels)}
-
-
-def bitmask_legend(labels: Sequence[str], encoding: str = "int") -> str:
-    """The instruction fragment that tells a worker how to encode its answer."""
-    _check_labels(labels)
-    if encoding == "bits":
-        order = ", ".join(labels)
-        return (
-            f"Answer each item with {len(labels)} digits, one per check in this "
-            f"order: {order}. 1 = true, 0 = false."
-        )
-    weights = ", ".join(f"{1 << i}={label}" for i, label in enumerate(labels))
-    return f"Answer each item with the sum of the values whose check is true: {weights}."

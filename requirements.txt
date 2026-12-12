@@ -1,0 +1,9 @@
+# Required by swarm.py (sniper.py needs only the standard library).
+PyYAML>=6.0
+
+# Optional. Each one is imported lazily and has a built-in fallback.
+anthropic>=1.0            # provider: anthropic (not needed for openai_compatible or --demo)
+trafilatura>=2.0          # better article extraction for `sniper.py web`
+tree-sitter>=0.23         # exact JS/TS outlines for `sniper.py map`
+tree-sitter-javascript>=0.23
+tree-sitter-typescript>=0.23
