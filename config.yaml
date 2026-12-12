@@ -1,0 +1,65 @@
+# claude-token-floor configuration. Every value here is read by swarm.py.
+
+provider: anthropic              # anthropic | openai_compatible
+
+openai_compatible:               # used only when provider is openai_compatible
+  base_url: https://openrouter.ai/api/v1
+  api_key_env: OPENAI_API_KEY    # name of the environment variable holding the key
+
+models:
+  worker: claude-haiku-5-5       # every batch goes here
+  orchestrator: claude-sonnet-5-5  # used only when a job sets "synthesize": true
+
+concurrency:
+  max_in_flight: 20              # asyncio.Semaphore size: API calls in flight at once
+  max_retries: 6                 # per call, on 408/409/429/5xx and network errors
+  backoff_base_seconds: 1.0      # delay bound doubles each attempt, full jitter
+  backoff_cap_seconds: 30.0
+
+batching:
+  batch_size: 10                 # items per call
+  max_batch_input_tokens: 6000   # a batch closes early rather than exceed this
+  max_task_input_tokens: 4000    # larger tasks are rejected, never truncated
+
+output:
+  encoding: int                  # int = bitmask 0-255 | bits = one 0/1 digit per check
+  tokens_per_item: 6             # max_tokens = items * tokens_per_item + tokens_overhead
+  tokens_overhead: 4
+  stop: ["]"]
+  prefill: "["                   # sent only to models whose profile says prefill: true
+  synthesis_max_tokens: 2000
+
+dedup: true
+
+interning:
+  enabled: true
+  legend: true                   # false = the model never sees the original strings
+
+cache:
+  warm_first: true               # run one batch alone first when the prefix is cacheable
+
+# Per-model request shape, matched by longest name prefix.
+#   prefill           the model accepts a trailing assistant message
+#   thinking          value for the Anthropic `thinking.type` field (omit to not send it)
+#   effort            value for Anthropic `output_config.effort` (omit to not send it)
+#   cache_min_tokens  shortest prefix Anthropic will cache for this model
+#   max_tokens_param  OpenAI-compatible name of the output cap
+#   extra_body        merged verbatim into OpenAI-compatible request bodies
+model_profiles:
+  default:
+    prefill: false
+  claude-haiku-5-5:
+    prefill: false               # a trailing assistant turn is a 400 on this model
+    thinking: disabled           # thinking is on by default and would eat max_tokens
+    effort: low
+    cache_min_tokens: 512
+  claude-haiku-4-5:
+    prefill: true
+    cache_min_tokens: 4096
+  claude-sonnet-5-5:
+    prefill: false
+    effort: medium
+    cache_min_tokens: 512
+  claude-sonnet-4-6:
+    prefill: false
+    cache_min_tokens: 1024

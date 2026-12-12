@@ -1,0 +1,326 @@
+"""Compression layer: token estimation, dedup, interning, batch packing, bitmasks.
+
+Pure standard library. Every function here is deterministic and offline.
+"""
+from __future__ import annotations
+
+import hashlib
+import math
+import re
+import unicodedata
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Iterable, Mapping, Sequence
+
+MAX_FLAGS = 8
+
+# --------------------------------------------------------------------------- #
+# Token estimation
+# --------------------------------------------------------------------------- #
+
+_PIECE = re.compile(r"[A-Za-z]+|\d+|\s+|[^\sA-Za-z\d]")
+
+
+def estimate_tokens(text: str) -> int:
+    """Estimate the token count of ``text`` without a tokenizer.
+
+    This is a heuristic, not a tokenizer: alphabetic runs cost one token per
+    ~6 characters, digit runs one per ~3, every punctuation mark one, and
+    whitespace only costs when it is a newline or indentation. On source code
+    it lands within roughly +/-15% of provider-reported counts (see README,
+    "Calibration"); real ``usage`` numbers always take precedence when a
+    provider returns them.
+    """
+    total = 0
+    for piece in _PIECE.findall(text):
+        head = piece[0]
+        if head.isalpha():
+            total += math.ceil(len(piece) / 6)
+        elif head.isdigit():
+            total += math.ceil(len(piece) / 3)
+        elif head.isspace():
+            if "\n" in piece:
+                total += 1
+        else:
+            total += 1
+    return total
+
+
+# --------------------------------------------------------------------------- #
+# SHA-256 deduplication
+# --------------------------------------------------------------------------- #
+
+
+def canonicalize(text: str) -> str:
+    """Normalise formatting noise that never changes what a task means.
+
+    Unicode is NFC-normalised, line endings become ``\\n``, trailing
+    whitespace on each line and blank lines at either end are dropped.
+    Indentation and interior blank lines are kept: they are significant in
+    code.
+    """
+    text = unicodedata.normalize("NFC", text).replace("\r\n", "\n").replace("\r", "\n")
+    lines = [line.rstrip() for line in text.split("\n")]
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    return "\n".join(lines)
+
+
+def payload_hash(text: str) -> str:
+    """SHA-256 of the canonical form of ``text``."""
+    return hashlib.sha256(canonicalize(text).encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class DedupPlan:
+    """Unique payloads plus the mapping needed to fan results back out."""
+
+    unique: list[str]
+    owners: list[list[str]]  # owners[i] = task ids that share unique[i]
+
+    @property
+    def total(self) -> int:
+        return sum(len(ids) for ids in self.owners)
+
+    def fan_out(self, results: Sequence[object]) -> dict[str, object]:
+        """Map one result per unique payload back to every original task id."""
+        if len(results) != len(self.unique):
+            raise ValueError(
+                f"expected {len(self.unique)} results, got {len(results)}"
+            )
+        return {
+            task_id: result
+            for ids, result in zip(self.owners, results)
+            for task_id in ids
+        }
+
+
+def dedupe(tasks: Iterable[tuple[str, str]]) -> DedupPlan:
+    """Collapse ``(task_id, payload)`` pairs whose canonical payloads match.
+
+    Only the payload is hashed, never the id. First-seen order is preserved
+    and the canonical text is what gets sent on.
+    """
+    index: dict[str, int] = {}
+    unique: list[str] = []
+    owners: list[list[str]] = []
+    seen_ids: set[str] = set()
+    for task_id, payload in tasks:
+        if task_id in seen_ids:
+            raise ValueError(f"duplicate task id: {task_id!r}")
+        seen_ids.add(task_id)
+        canonical = canonicalize(payload)
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        slot = index.get(digest)
+        if slot is None:
+            index[digest] = len(unique)
+            unique.append(canonical)
+            owners.append([task_id])
+        else:
+            owners[slot].append(task_id)
+    return DedupPlan(unique, owners)
+
+
+# --------------------------------------------------------------------------- #
+# Symbol and path interning
+# --------------------------------------------------------------------------- #
+
+_SYMBOL = re.compile(
+    r"https?://[^\s\"'<>)\]]+"            # URLs
+    r"|(?:[A-Za-z]:)?(?:[/\\][\w.\-]+){3,}"  # file paths, three or more segments
+    r"|[A-Za-z_][A-Za-z0-9_]{15,}"        # long identifiers
+)
+_SIGILS = ("@", "$", "~", "%")
+
+
+@dataclass
+class InternTable:
+    """Result of interning: rewritten texts plus the table to undo it."""
+
+    texts: list[str]
+    symbols: list[str] = field(default_factory=list)
+    sigil: str = "@"
+    tokens_saved: int = 0
+
+    def legend(self) -> str:
+        """One ``<sigil><n>=<symbol>`` line per symbol; empty when unused."""
+        return "\n".join(f"{self.sigil}{i}={s}" for i, s in enumerate(self.symbols))
+
+    def hydrate(self, text: str) -> str:
+        """Replace every placeholder in ``text`` with its original string."""
+        if not self.symbols:
+            return text
+        pattern = re.compile(re.escape(self.sigil) + r"(\d+)")
+
+        def restore(match: re.Match[str]) -> str:
+            n = int(match.group(1))
+            return self.symbols[n] if n < len(self.symbols) else match.group(0)
+
+        return pattern.sub(restore, text)
+
+
+def intern(texts: Sequence[str], *, legend: bool = True, min_count: int = 2) -> InternTable:
+    """Replace repeated long paths, URLs and identifiers with ``@0``, ``@1``...
+
+    A symbol is interned only when doing so saves tokens by the estimator:
+    ``count * (cost(symbol) - cost(placeholder))`` must exceed what the legend
+    line costs. With ``legend=False`` the model never sees the original
+    string (cheaper, but lossy: the model cannot reason about a path it
+    cannot read). If nothing pays for itself the texts come back unchanged.
+    """
+    joined = "\n".join(texts)
+    sigil = next((s for s in _SIGILS if not re.search(re.escape(s) + r"\d", joined)), None)
+    if sigil is None:
+        return InternTable(list(texts))
+
+    counts = Counter(_SYMBOL.findall(joined))
+    candidates = sorted(
+        (s for s, c in counts.items() if c >= min_count),
+        key=lambda s: (-counts[s] * len(s), s),
+    )
+    chosen: list[str] = []
+    saved = 0
+    for symbol in candidates:
+        placeholder = f"{sigil}{len(chosen)}"
+        per_use = estimate_tokens(symbol) - estimate_tokens(placeholder)
+        legend_cost = estimate_tokens(f"{placeholder}={symbol}\n") if legend else 0
+        gain = counts[symbol] * per_use - legend_cost
+        if gain > 0:
+            chosen.append(symbol)
+            saved += gain
+    if not chosen:
+        return InternTable(list(texts))
+
+    lookup = {s: f"{sigil}{i}" for i, s in enumerate(chosen)}
+    # Longest first so a path is never clobbered by an identifier inside it.
+    pattern = re.compile("|".join(re.escape(s) for s in sorted(chosen, key=len, reverse=True)))
+    rewritten = [pattern.sub(lambda m: lookup[m.group(0)], t) for t in texts]
+    return InternTable(rewritten, chosen, sigil, saved)
+
+
+# --------------------------------------------------------------------------- #
+# Carpool batch packer
+# --------------------------------------------------------------------------- #
+
+
+def pack_batch(inputs: Sequence[str]) -> str:
+    """Number ``inputs`` into one prompt body.
+
+    Single-line inputs use ``0: <input>``. As soon as any input spans
+    several lines every item gets its own ``<<n>>`` header line instead, so
+    a line of code that happens to look like ``1: ...`` cannot be mistaken
+    for an item boundary.
+    """
+    if not inputs:
+        raise ValueError("cannot pack an empty batch")
+    if any("\n" in text for text in inputs):
+        return "\n".join(f"<<{i}>>\n{text}" for i, text in enumerate(inputs))
+    return "\n".join(f"{i}: {text}" for i, text in enumerate(inputs))
+
+
+def chunk(items: Sequence[str], size: int, max_tokens: int | None = None) -> list[list[int]]:
+    """Split item indices into batches of at most ``size`` items.
+
+    When ``max_tokens`` is given a batch is also closed before its estimated
+    input would exceed it; an item larger than the budget travels alone.
+    """
+    if size < 1:
+        raise ValueError("batch size must be >= 1")
+    batches: list[list[int]] = []
+    current: list[int] = []
+    used = 0
+    for i, text in enumerate(items):
+        cost = estimate_tokens(text) + 3
+        over = max_tokens is not None and current and used + cost > max_tokens
+        if len(current) == size or over:
+            batches.append(current)
+            current, used = [], 0
+        current.append(i)
+        used += cost
+    if current:
+        batches.append(current)
+    return batches
+
+
+class AnswerError(ValueError):
+    """The model's reply could not be mapped onto the batch it was given."""
+
+
+def parse_answers(text: str, expected: int, labels: int, encoding: str = "int") -> list[int]:
+    """Parse a model reply into ``expected`` bitmask integers.
+
+    Accepts a JSON-style array with or without its brackets (a prefilled
+    ``[`` and a ``]`` stop sequence both remove them) and ignores code fences
+    or stray whitespace. Raises :class:`AnswerError` when the count is wrong
+    or a value cannot be a mask over ``labels`` flags.
+    """
+    body = text.strip()
+    if "[" in body:
+        body = body.split("[", 1)[1]
+    body = body.split("]", 1)[0]
+    tokens = [t.strip().strip("\"'`") for t in re.split(r"[,\s]+", body) if t.strip()]
+    if len(tokens) != expected:
+        raise AnswerError(f"expected {expected} answers, got {len(tokens)}: {text[:80]!r}")
+    values = []
+    for token in tokens:
+        if encoding == "bits":
+            if len(token) != labels or set(token) - {"0", "1"}:
+                raise AnswerError(f"not a {labels}-digit bit string: {token!r}")
+            value = sum(1 << i for i, ch in enumerate(token) if ch == "1")
+        else:
+            if not token.isdigit():
+                raise AnswerError(f"not an integer: {token!r}")
+            value = int(token)
+            if value >= 1 << labels:
+                raise AnswerError(f"{value} is out of range for {labels} flags")
+        values.append(value)
+    return values
+
+
+# --------------------------------------------------------------------------- #
+# Bitmask flags
+# --------------------------------------------------------------------------- #
+
+
+def _check_labels(labels: Sequence[str]) -> None:
+    if not 1 <= len(labels) <= MAX_FLAGS:
+        raise ValueError(f"need 1..{MAX_FLAGS} labels, got {len(labels)}")
+    if len(set(labels)) != len(labels):
+        raise ValueError("labels must be unique")
+
+
+def encode_bitmask(flags: Mapping[str, bool], labels: Sequence[str]) -> int:
+    """Pack booleans into an integer; ``labels[i]`` is bit ``i`` (value ``2**i``)."""
+    _check_labels(labels)
+    extra = set(flags) - set(labels)
+    if extra:
+        raise ValueError(f"unknown labels: {sorted(extra)}")
+    missing = [label for label in labels if label not in flags]
+    if missing:
+        raise ValueError(f"missing labels: {missing}")
+    return sum(1 << i for i, label in enumerate(labels) if flags[label])
+
+
+def decode_bitmask(val: int, labels: list[str]) -> dict:
+    """Unpack an integer produced by :func:`encode_bitmask`."""
+    _check_labels(labels)
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise TypeError(f"bitmask must be an int, got {type(val).__name__}")
+    if not 0 <= val < 1 << len(labels):
+        raise ValueError(f"{val} is out of range for {len(labels)} flags")
+    return {label: bool(val >> i & 1) for i, label in enumerate(labels)}
+
+
+def bitmask_legend(labels: Sequence[str], encoding: str = "int") -> str:
+    """The instruction fragment that tells a worker how to encode its answer."""
+    _check_labels(labels)
+    if encoding == "bits":
+        order = ", ".join(labels)
+        return (
+            f"Answer each item with {len(labels)} digits, one per check in this "
+            f"order: {order}. 1 = true, 0 = false."
+        )
+    weights = ", ".join(f"{1 << i}={label}" for i, label in enumerate(labels))
+    return f"Answer each item with the sum of the values whose check is true: {weights}."
