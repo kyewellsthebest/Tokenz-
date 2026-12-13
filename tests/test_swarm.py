@@ -647,7 +647,7 @@ def test_demo_runs_offline_without_key_or_network():
     assert done.stderr == ""
     for needed in ("0% duplicates (dedup off)", "not of the tool", "simulated model is always",
                    "NOT a\n  multi-turn tool-using subagent", "dedup off", "interning", "int-bitmask",
-                   "Prompt caching: static prefix", "Estimated cost at config.yaml prices"):
+                   "Prompt caching: static prefix", "Thinking: the shipped profile", "Batch size: 20 items", "Estimated cost at config.yaml prices"):
         assert needed in report, needed
 
 
@@ -659,3 +659,254 @@ def test_demo_numbers_are_computed_from_the_workload():
     naive = asyncio.run(demo.run_naive(small, "m"))
     assert naive.calls == 40
     assert result.usage.total_tokens < naive.total_tokens
+
+
+# -- examples (in-context learning) ----------------------------------------- #
+
+def test_examples_are_rendered_once_in_the_static_prefix():
+    cfg = config()
+    with_examples = swarm.Job("Check things.", LABELS, job(25).tasks,
+                              examples=(("item 5", 5), ("item 0", 0)))
+    _, transport, _ = run(with_examples, cfg)
+    statics = {r.static for r in transport.requests}
+    assert len(statics) == 1 and len(transport.requests) == 3
+    static = statics.pop()
+    assert static.endswith('Example message:\n0: item 5\n1: item 0\nExample reply:\n{"0":["a","c"],"1":[]}')
+    assert all("Example" not in r.user for r in transport.requests)
+    lettered = swarm.static_prefix(with_examples, config(output__encoding="letters"))
+    assert lettered.endswith('Example reply:\n{"0":"ac","1":""}')
+
+
+def test_parse_job_validates_examples():
+    base = {"instruction": "x", "labels": ["a", "b"], "tasks": [{"id": "1", "input": "i"}]}
+    parsed = swarm.parse_job({**base, "examples": [{"input": "e", "true": ["b"]}, {"input": "f", "true": []}]})
+    assert parsed.examples == (("e", 2), ("f", 0))
+    for bad in ([{"input": "e", "true": ["zzz"]}], [{"input": "e"}], [{"true": []}], "nope", ["x"]):
+        with pytest.raises(swarm.JobError, match="examples"):
+            swarm.parse_job({**base, "examples": bad})
+
+
+def test_examples_are_part_of_the_result_cache_identity(tmp_path):
+    cfg = config()
+    plain = job(3)
+    shown = swarm.Job(plain.instruction, LABELS, plain.tasks, examples=(("item 9", 1),))
+    assert swarm.Ledger(tmp_path / "f", plain, cfg).job != swarm.Ledger(tmp_path / "f", shown, cfg).job
+
+
+# -- checklist encoding and profile margin ---------------------------------- #
+
+def test_checklist_requests_have_no_stop_sequence():
+    def checklist(request):
+        masks = [truth(t) for t in items_of(request)]
+        return Reply(codec.render_reply(masks, LABELS, "checklist"), 100, 40)
+    result, transport, _ = run(job(12), config(output__encoding="checklist"), FakeTransport(checklist))
+    assert all(r.stop == () for r in transport.requests)
+    assert result.masks == {f"t{i}": i % 8 for i in range(12)}
+
+
+def test_a_thinking_profile_can_widen_the_output_cap():
+    cfg = config()
+    plain = swarm.Swarm(cfg, None).request("S", ["a", "b"], "test-model", LABELS).max_tokens
+    cfg["model_profiles"]["default"]["max_tokens_margin"] = 8
+    wide = swarm.Swarm(cfg, None).request("S", ["a", "b"], "test-model", LABELS).max_tokens
+    assert plain == codec.answer_budget(2, LABELS, "names", 1.5)
+    assert wide == codec.answer_budget(2, LABELS, "names", 8)
+
+
+# -- cascade ---------------------------------------------------------------- #
+
+def cascade(**settings):
+    cfg = config()
+    cfg["models"]["orchestrator"] = "big-model"
+    cfg["cascade"] = {"enabled": True, "signals": ["self_flag"], "mode": "direct",
+                      "model": "worker", "votes": 1, "max_share": 1.0, "max_tokens": 300, **settings}
+    return cfg
+
+
+def sloppy(wrong=("item 3", "item 7"), flag=True):
+    """A worker that gets ``wrong`` items wrong inside a batch but right alone."""
+    def handler(request):
+        items = items_of(request) or [request.user]
+        if "ANSWER:" in request.static:                       # reason mode, one item
+            names = [l for b, l in enumerate(LABELS) if truth(items[0]) >> b & 1]
+            return Reply("line one\nline two\nANSWER: " + json.dumps(names), 80, 30)
+        masks = [truth(t) ^ (1 if t in wrong and len(items) > 1 else 0) for t in items]
+        body = json.loads(names_reply(masks))
+        if '"?"' in request.static:
+            body["?"] = [i for i, t in enumerate(items) if t in wrong] if flag else []
+        return Reply(json.dumps(body, separators=(",", ":")), 100, 10)
+    return handler
+
+
+def test_cascade_is_off_by_default_and_adds_nothing():
+    result, transport, _ = run(job(10))
+    assert swarm.cascade_settings(swarm.load_config())["signals"] == []
+    assert '"?"' not in transport.requests[0].static
+    assert result.flagged == {} and "cascade" not in result.summary()
+
+
+def test_self_flagged_items_are_escalated_and_fixed():
+    result, transport, _ = run(job(10), cascade(), FakeTransport(sloppy()))
+    assert result.masks == {f"t{i}": i % 8 for i in range(10)}            # both errors repaired
+    assert result.flagged == {"self_flag": ["t3", "t7"]} and result.escalated == ["t3", "t7"]
+    assert result.first_pass["t3"] == 3 ^ 1 and result.first_pass["t0"] == 0
+    singles = [r for r in transport.requests if len(items_of(r)) == 1]
+    assert sorted(items_of(r)[0] for r in singles) == ["item 3", "item 7"]
+    assert all('"?"' not in r.static for r in singles)                    # escalation asks plainly
+    assert (result.usage.calls, result.cascade_usage.calls) == (1, 2)     # reported separately
+    assert result.summary()["cascade"] == {"flagged": 2, "escalated": 2, "changed": 2,
+                                           "calls": 2, "in": 200, "out": 20}
+    assert result.summary()["usage"]["calls"] == 1
+
+
+def test_unflagged_errors_are_missed_by_the_self_flag_signal():
+    result, _, _ = run(job(10), cascade(), FakeTransport(sloppy(flag=False)))
+    assert result.escalated == [] and result.masks["t3"] == 3 ^ 1
+
+
+def test_disagree_signal_runs_a_second_pass_in_reverse_order():
+    seen = []
+
+    def handler(request):
+        items = items_of(request)
+        seen.append(items)
+        masks = [truth(t) ^ (1 if t == "item 3" and len(seen) == 1 else 0) for t in items]
+        return Reply(names_reply(masks), 100, 10)
+    result, _, _ = run(job(10), cascade(signals=["disagree"]), FakeTransport(handler))
+    assert seen[0] == [f"item {i}" for i in range(10)]
+    assert seen[1] == [f"item {i}" for i in range(9, -1, -1)]             # different batch-mates
+    assert seen[2] == ["item 3"]                                          # only the disagreement
+    assert result.flagged == {"disagree": ["t3"]} and result.masks["t3"] == 3
+    assert result.cascade_usage.calls == 2 and result.usage.calls == 1
+
+
+def test_split_signal_flags_items_that_came_out_of_a_split():
+    calls = []
+
+    def handler(request):
+        items = items_of(request)
+        calls.append(len(items))
+        if len(items) == 10:
+            return Reply(names_reply([0] * 9), 100, 10)                   # wrong length once
+        return Reply(names_reply([truth(t) for t in items]), 100, 10)
+    result, _, _ = run(job(20), cascade(signals=["split"], max_share=0.25), FakeTransport(handler))
+    assert len(result.flagged["split"]) == 20                             # both batches were split
+    assert len(result.escalated) == 5                                     # 25% of 20: the hard cap
+    assert result.masks == {f"t{i}": i % 8 for i in range(20)}
+
+
+def test_cascade_budget_cap_limits_escalations():
+    wrong = tuple(f"item {i}" for i in range(8))
+    result, _, _ = run(job(8), cascade(max_share=0.25), FakeTransport(sloppy(wrong)))
+    assert len(result.flagged["self_flag"]) == 8 and len(result.escalated) == 2
+    assert result.cascade_usage.calls == 2
+    assert sum(result.masks[f"t{i}"] == i % 8 for i in range(8)) == 2      # the rest stay wrong
+    none, _, _ = run(job(8), cascade(max_share=0), FakeTransport(sloppy(wrong)))
+    assert none.escalated == [] and none.cascade_usage.calls == 0
+
+
+def test_reason_mode_asks_one_item_with_room_to_reason_and_discards_the_reasoning():
+    result, transport, _ = run(job(10), cascade(mode="reason", model="orchestrator"),
+                               FakeTransport(sloppy()))
+    reasoned = [r for r in transport.requests if "ANSWER:" in r.static]
+    assert len(reasoned) == 2 and {r.user for r in reasoned} == {"item 3", "item 7"}
+    assert all(r.model == "big-model" and r.max_tokens == 300 and r.stop == () for r in reasoned)
+    assert "three short lines" in reasoned[0].static and "Check things." in reasoned[0].static
+    assert result.masks["t3"] == 3 and result.masks["t7"] == 7
+
+
+def test_votes_take_the_majority_and_a_tie_keeps_the_first_answer():
+    def voter(replies):
+        count = iter(range(100))
+
+        def handler(request):
+            items = items_of(request)
+            if len(items) > 1:
+                body = json.loads(names_reply([0] * len(items)))
+                body["?"] = [0]
+                return Reply(json.dumps(body), 100, 10)
+            return Reply(names_reply([replies[next(count)]]), 50, 5)
+        return handler
+    three, _, _ = run(job(4), cascade(votes=3), FakeTransport(voter([1, 3, 2])))
+    assert three.masks["t0"] == 3                       # a: 2 of 3, b: 2 of 3
+    assert three.cascade_usage.calls == 3
+    two, _, _ = run(job(4), cascade(votes=2), FakeTransport(voter([1, 0])))
+    assert two.masks["t0"] == 0                         # 1-1 tie on a: first pass said 0
+
+
+def test_failed_escalation_keeps_the_first_answer():
+    def handler(request):
+        items = items_of(request)
+        if len(items) == 1:
+            raise TransportError("bad request", 400)
+        body = json.loads(names_reply([truth(t) for t in items]))
+        body["?"] = [2]
+        return Reply(json.dumps(body), 100, 10)
+    result, _, _ = run(job(5), cascade(), FakeTransport(handler))
+    assert result.masks == {f"t{i}": i for i in range(5)} and not result.errors
+
+
+def test_cascade_settings_are_validated():
+    for bad in ({"signals": ["hunch"]}, {"mode": "ponder"}, {"model": "intern"}):
+        with pytest.raises(swarm.JobError, match="cascade"):
+            swarm.cascade_settings(cascade(**bad))
+    assert swarm.cascade_settings(cascade(signals="split"))["signals"] == ["split"]
+
+
+def test_cascade_records_final_answers_in_the_result_cache(tmp_path):
+    cfg = cascade()
+    the_job = job(10)
+    path = tmp_path / "done.jsonl"
+    run(the_job, cfg, FakeTransport(sloppy()), ledger=swarm.Ledger(path, the_job, cfg))
+    stored = {json.loads(line)["key"]: json.loads(line)["mask"] for line in path.read_text().splitlines()}
+    assert stored[codec.payload_hash("item 3")] == 3    # the escalated answer, not the first pass
+    again = run(the_job, cfg, NoCalls(), ledger=swarm.Ledger(path, the_job, cfg))[0]
+    assert again.masks == {f"t{i}": i % 8 for i in range(10)} and again.usage.calls == 0
+
+
+def test_dry_run_reports_the_cascade_ceiling():
+    report = swarm.Swarm(cascade(signals=["disagree"], votes=3, max_share=0.5), None).estimate(job(20))
+    assert report["cascade_second_pass_batches"] == 2
+    assert report["cascade_max_escalation_calls"] == 30
+    assert swarm.Swarm(config(), None).estimate(job(20))["cascade_max_escalation_calls"] == 0
+
+
+def test_results_file_in_config_works_like_resume(tmp_path, monkeypatch, capsys):
+    tasks = tmp_path / "tasks.json"
+    tasks.write_text(json.dumps({
+        "instruction": "Check things.", "labels": LABELS,
+        "tasks": [{"id": f"t{i}", "input": f"item {i}"} for i in range(4)]}))
+    cfg = config()
+    cfg["cache"]["results_file"] = str(tmp_path / "cache.jsonl")
+    monkeypatch.setattr(swarm, "load_config", lambda path: cfg)
+    monkeypatch.setattr(swarm, "make_transport", lambda c: FakeTransport())
+    assert swarm.main([str(tasks)]) == 0
+    monkeypatch.setattr(swarm, "make_transport", lambda c: NoCalls())
+    assert swarm.main([str(tasks)]) == 0
+    assert json.loads(capsys.readouterr().out.splitlines()[-1])["resumed"] == 4
+
+
+def test_a_model_profile_can_set_its_own_batch_size():
+    cfg = config()
+    cfg["model_profiles"]["default"]["batch_size"] = 4
+    _, transport, _ = run(job(12), cfg)
+    assert [len(items_of(r)) for r in transport.requests] == [4, 4, 4]
+    assert swarm.batch_size(config(), "test-model") == config()["batching"]["batch_size"]
+
+
+def test_a_thinking_budget_is_added_to_the_output_cap():
+    cfg = config()
+    cfg["model_profiles"]["default"]["thinking_budget"] = 1024
+    cap = swarm.Swarm(cfg, None).request("S", ["a", "b"], "test-model", LABELS).max_tokens
+    assert cap == 1024 + codec.answer_budget(2, LABELS, "names", 1.5)   # the API needs cap > budget
+
+
+def test_shipped_haiku_profile_thinks_and_batches_twenty():
+    cfg = swarm.load_config()
+    for name in ("claude-haiku-5-5", "anthropic/claude-haiku-5.5"):
+        profile = swarm.model_profile(cfg, name)
+        assert profile["batch_size"] == 20 and profile["max_tokens_margin"] == 8
+    assert swarm.model_profile(cfg, "claude-haiku-5-5")["thinking"] == "adaptive"
+    assert swarm.model_profile(cfg, "anthropic/claude-haiku-5.5")["extra_body"] == {
+        "reasoning": {"effort": "low"}}
+    assert "batch_size" not in swarm.model_profile(cfg, "claude-haiku-4-5")

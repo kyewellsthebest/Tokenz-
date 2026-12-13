@@ -521,3 +521,41 @@ def test_sniper_core_commands_need_only_the_standard_library(tmp_path):
     assert run("map", str(SAMPLES / "sample.py")).returncode == 0
     assert run("slice", str(SAMPLES / "sample.py"), "1:2").returncode == 0
     assert run("exec", "true").stdout == "exit=0\n"
+
+
+# -- lesson ------------------------------------------------------------------ #
+
+def test_lesson_appends_dedups_and_keeps_one_line(tmp_path):
+    path = tmp_path / ".claude" / "LESSONS.md"
+    assert "1 lessons" in sniper.cmd_lesson("flaky test ->  rerun\nwith -x", path)
+    assert "already recorded" in sniper.cmd_lesson("Flaky test -> rerun with -x", path)
+    sniper.cmd_lesson("import error -> activate the venv", path)
+    lines = path.read_text().splitlines()
+    assert lines == [sniper.LESSONS_HEADER, "- flaky test -> rerun with -x",
+                     "- import error -> activate the venv"]
+
+
+def test_lesson_file_is_capped_by_dropping_the_oldest(tmp_path):
+    path = tmp_path / "LESSONS.md"
+    for i in range(40):
+        sniper.cmd_lesson(f"trigger number {i} -> the fix that worked for case {i}", path, max_tokens=150)
+    text = path.read_text()
+    assert sniper.estimate_tokens(text) <= 150
+    assert "case 39" in text and "case 0 " not in text and "trigger number 0 " not in text
+    note = sniper.cmd_lesson("a much longer final lesson " * 3 + "-> and its equally long fix",
+                             path, max_tokens=150)
+    assert "dropped the" in note and "case 39" in path.read_text()
+
+
+def test_lesson_rejects_empty_and_overlong_text(tmp_path):
+    for bad in ("   ", "x" * 300):
+        with pytest.raises(sniper.SniperError):
+            sniper.cmd_lesson(bad, tmp_path / "L.md")
+    assert not (tmp_path / "L.md").exists()
+
+
+def test_lesson_cli_writes_only_the_project_lessons_file(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    assert sniper.main(["lesson", "a -> b"]) == 0
+    assert ".claude/LESSONS.md: 1 lessons" in capsys.readouterr().out
+    assert [str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*") if p.is_file()] == [".claude/LESSONS.md"]

@@ -268,3 +268,67 @@ def test_encode_bitmask_needs_exactly_the_labels():
         codec.encode_bitmask({"x": True}, ["x", "y"])
     with pytest.raises(ValueError, match="unknown"):
         codec.encode_bitmask({"x": True, "y": False, "q": True}, ["x", "y"])
+
+
+# -- letters, checklist, self-flag, reasoned answers ------------------------- #
+
+@pytest.mark.parametrize("encoding", ["names", "letters", "checklist", "int"])
+def test_render_reply_round_trips_through_the_parser(encoding):
+    masks = [0, 1, 6, 7, 5]
+    reply = codec.render_reply(masks, LABELS, encoding)
+    assert " " not in reply                                  # minified
+    assert codec.parse_answers(reply, 5, LABELS, encoding) == masks
+    worst = codec.worst_reply(5, LABELS, encoding)
+    assert codec.parse_answers(worst, 5, LABELS, encoding) == [7] * 5
+    assert codec.answer_budget(5, LABELS, encoding, 1.0) == codec.estimate_tokens(worst)
+
+
+def test_letters_encoding():
+    text = codec.answer_format(LABELS, "letters")
+    assert "a=a, b=b, c=c" in text and '{"0":"a","1":""}' in text
+    assert codec.parse_answers('{"0":"ac","1":"","2":"b"}', 3, LABELS, "letters") == [5, 0, 2]
+    for bad in ('{"0":"ad","1":"","2":""}', '{"0":["a"],"1":"","2":""}'):
+        with pytest.raises(codec.AnswerError, match="unknown check"):
+            codec.parse_answers(bad, 3, LABELS, "letters")
+
+
+def test_checklist_encoding_needs_every_check_and_has_no_stop_sequence():
+    assert codec.ENCODINGS["checklist"] == ("{", "")          # "}" occurs inside the reply
+    assert '{"0":{"a":1,"b":0,"c":0}}' in codec.answer_format(LABELS, "checklist")
+    good = '{"0":{"a":1,"b":0,"c":1},"1":{"a":0,"b":0,"c":0}}'
+    assert codec.parse_answers(good, 2, LABELS, "checklist") == [5, 0]
+    assert codec.parse_answers("```json\n" + good + "\n```", 2, LABELS, "checklist") == [5, 0]
+    for bad in ('{"0":{"a":1,"b":0},"1":{"a":0,"b":0,"c":0}}',          # a check is missing
+                '{"0":{"a":1,"b":0,"c":2},"1":{"a":0,"b":0,"c":0}}',    # not 0 or 1
+                '{"0":["a"],"1":[]}'):
+        with pytest.raises(codec.AnswerError, match="every check"):
+            codec.parse_answers(bad, 2, LABELS, "checklist")
+
+
+def test_self_flag_key_is_accepted_only_when_asked_for():
+    reply = '{"0":["a"],"1":[],"2":["b"],"?":[1,2]}'
+    assert codec.parse_reply(reply, 3, LABELS, "names", self_flag=True) == ([1, 0, 2], {1, 2})
+    assert codec.parse_reply('{"0":["a"],"1":[],"2":[]}', 3, LABELS, "names", True) == ([1, 0, 0], set())
+    assert codec.parse_reply('"0":"a","1":"","?":[0]', 2, LABELS, "letters", True) == ([1, 0], {0})
+    with pytest.raises(codec.AnswerError, match="expected items"):
+        codec.parse_reply(reply, 3, LABELS, "names")                     # not asked for
+    for bad in ('{"0":[],"1":[],"2":[],"?":[7]}', '{"0":[],"1":[],"2":[],"?":"1"}'):
+        with pytest.raises(codec.AnswerError, match="bad"):
+            codec.parse_reply(bad, 3, LABELS, "names", True)
+    assert '"?"' in codec.answer_format(LABELS, "names", True)
+    assert '"?"' not in codec.answer_format(LABELS, "names")
+    with pytest.raises(ValueError):
+        codec.answer_format(LABELS, "int", True)
+    flagged = codec.worst_reply(4, LABELS, "names", True)
+    assert codec.parse_reply(flagged, 4, LABELS, "names", True) == ([7] * 4, {0, 1, 2, 3})
+    assert codec.answer_budget(4, LABELS, "names", 1.5, True) > codec.answer_budget(4, LABELS)
+
+
+def test_parse_reasoned_keeps_only_the_answer_line():
+    text = 'The except has no type.\nNo eval.\nANSWER: ["a", "c"]'
+    assert codec.parse_reasoned(text, LABELS) == 5
+    assert codec.parse_reasoned("thinking...\nANSWER: []\n", LABELS) == 0
+    assert codec.parse_reasoned('ANSWER: ["a"]\nwait.\nANSWER: ["b"]', LABELS) == 2   # last one wins
+    for bad in ("no marker here", 'ANSWER: ["zzz"]', "ANSWER: a and b"):
+        with pytest.raises(codec.AnswerError):
+            codec.parse_reasoned(bad, LABELS)

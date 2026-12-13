@@ -69,8 +69,13 @@ def test_anthropic_omits_prefill_and_sets_thinking_for_models_that_need_it():
     request = Request("claude-haiku-5-5", "S", "U", 64, ("}",), "{", profile)
     sent = AnthropicTransport.build_kwargs(request)
     assert sent["messages"] == [{"role": "user", "content": "U"}]   # prefill would be a 400
-    assert sent["thinking"] == {"type": "disabled"}
+    assert sent["thinking"] == {"type": "adaptive"}    # measured: off loses 4 in 10 hard items
     assert sent["output_config"] == {"effort": "low"}
+
+    budgeted = Request("claude-haiku-4-5", "S", "U", 2000, (), "",
+                       {"thinking": "enabled", "thinking_budget": 1024})
+    assert AnthropicTransport.build_kwargs(budgeted)["thinking"] == {
+        "type": "enabled", "budget_tokens": 1024}
 
     legacy = Request("claude-haiku-4-5", "S", "U", 64, ("}",), "{",
                      {**swarm.model_profile(cfg, "claude-haiku-4-5"), "prefill": True})
@@ -238,3 +243,11 @@ def test_simulated_transport_counts_static_user_and_reply():
     transport = SimulatedTransport(lambda request: "a b c")
     reply = run(transport.complete(Request("m", "one two", "three", 10)))
     assert (reply.input_tokens, reply.output_tokens, transport.calls) == (3, 3, 1)
+
+
+def test_openai_cache_control_is_sent_only_when_the_profile_asks():
+    plain = OpenAICompatTransport.build_body(Request("m", "S", "U", 64))
+    assert plain["messages"][0] == {"role": "system", "content": "S"}
+    marked = OpenAICompatTransport.build_body(Request("m", "S", "U", 64, profile={"cache_control": True}))
+    assert marked["messages"][0]["content"] == [
+        {"type": "text", "text": "S", "cache_control": {"type": "ephemeral"}}]

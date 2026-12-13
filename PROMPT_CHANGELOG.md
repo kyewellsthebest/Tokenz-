@@ -58,3 +58,12 @@ The `tasks.json` schema, the swarm's output and exit codes, the dedup canonical 
 - A prompt cache read. None was ever observed.
 - The Jina Reader success path. The host was blocked in the test environment.
 - A baseline of multi-turn, tool-using subagents. This is the one scenario where a reduction of 85–95% is plausible, and it was not measured.
+
+## Round 3: reasoning tactics, each measured before becoming a default (2026-12-13)
+
+- **Thinking on, not off, for Haiku 5.5 workers.** v2 disabled thinking to stop it eating `max_tokens`. On a 64-snippet near-miss set that cost 24 to 28 wrong answers per run; low-effort thinking with a wider cap scored 64/64 in all twelve batched runs at 10, 20 and 25 per call for 17k tokens against 37k naive. The saving in dollars against naive without thinking is 15%, because thinking is output.
+- **Per-profile `batch_size`, 20 for Haiku 5.5.** 64/64 three times at 10, 20 and 25 per call with thinking; 20 used 8% fewer tokens than 10. Without thinking 20 per call scored 25-32, so the global default stays 10.
+- **Added opt-in, not default:** job `examples` (+2 to 3 of 64 on Haiku 4.5 only), `letters` and `checklist` encodings (worse or dearer than `names`), the cascade (59-60 of 64, below thinking batches, more tokens), Haiku 4.5 thinking (62-64 against 52-55, twice the tokens), a cross-run result cache.
+- **Measured useless:** worker self-flagging (0-1 flags for 25 errors) and split-and-retry as uncertainty signals; three-vote majority over one re-ask.
+- **`THINKING.md` and `sniper.py lesson` added;** `SKILL.md` reworded to fit the pointer under 450 tokens (449): "Read smaller files directly" became "Files over 100 lines only", and the reason after "bottom-up" was dropped.
+- **Not verified in round 3:** the playbook's effect on a live session; native Anthropic `thinking` parameters (only the OpenRouter `reasoning` equivalents ran live); the result cache and `lesson` live (offline tests only); gpt-oss-20b beyond floor, batches of 5 and one naive run.

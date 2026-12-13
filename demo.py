@@ -14,7 +14,7 @@ import re
 from typing import Any
 
 import codec
-from swarm import Job, Swarm, Usage, model_price, model_profile, static_prefix
+from swarm import Job, Swarm, Usage, batch_size, model_price, model_profile, static_prefix
 from transports import Request, SimulatedTransport
 
 CHECKS = {
@@ -42,15 +42,16 @@ def instruction(labels: list[str]) -> str:
     return "Audit each Python snippet. " + " ".join(f"{name}: {CHECKS[name]}." for name in labels)
 
 
-def naive_system(labels: list[str]) -> str:
+def naive_system(labels: list[str], task: str | None = None) -> str:
     """What a typical one-agent-per-task setup sends: a conversational system
-    prompt and a request for a JSON object."""
+    prompt and a request for a JSON object. ``task`` replaces the demo's own
+    check definitions."""
     return (
         "You are an expert senior Python security and code-quality auditor. You will be "
         "given a single source file excerpt. Carefully review the code and determine "
         "whether each of the listed issues is present. Be thorough and precise, and "
         "consider the code exactly as written.\n\n"
-        + instruction(labels)
+        + (task or instruction(labels))
         + "\n\nRespond with a JSON object whose keys are the check names and whose "
         "values are booleans. Do not include any other text."
     )
@@ -278,6 +279,15 @@ def run(config: dict[str, Any]) -> str:
             "no cache discount. Caching pays only with a large shared context."
             if not cache_min or static_tokens < cache_min else
             "cache reads on every call after the first."),
+        f"Batch size: {batch_size(config, model)} items per call (the {model} profile; "
+        f"other models use {config['batching']['batch_size']}).",
+        "Thinking: the shipped profile lets the worker think at low effort. Thinking is",
+        "  billed as output and is NOT simulated here, so real output is several times",
+        "  the figure above. Measured live on 2026-12-13 (64 near-miss snippets, no",
+        "  duplicates, 3 runs): 16.8k-17.4k tokens and 64/64 exact, against 37k-44k for",
+        "  one call per task; in dollars 15% below naive without thinking, 48% below",
+        "  naive with it. With thinking off the same job cost 11.9k tokens and scored",
+        "  36-40/64. README, \"Reasoning tactics, measured\".",
         "The duplicate rate is a property of this demo workload, not of the tool.",
         "For measured numbers against real models run: python bench/live_bench.py",
     ]

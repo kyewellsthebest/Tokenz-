@@ -5,6 +5,7 @@ import sniper
 from conftest import ROOT
 
 SKILL = (ROOT / "SKILL.md").read_text(encoding="utf-8")
+THINKING = (ROOT / "THINKING.md").read_text(encoding="utf-8")
 
 
 def test_skill_has_frontmatter_claude_code_can_discover():
@@ -14,12 +15,25 @@ def test_skill_has_frontmatter_claude_code_can_discover():
 
 
 def test_skill_stays_under_450_tokens():
-    # Exact count (bench/count_tokens.py, provider usage): 448 tokens on Claude
-    # Haiku 5.5, Sonnet 5.5 and Opus 5.5, 340 on Haiku 4.5, where the estimator
-    # says 358. The newest tokenizer therefore runs 1.25x the estimate on this
-    # file, and 359 * 1.25 = 449 < 450. Re-measure after any edit to SKILL.md.
-    assert codec.estimate_tokens(SKILL) <= 359
-    assert len(SKILL) <= 1000
+    # Exact count (bench/count_tokens.py, provider usage, 2026-12-13): 449 tokens
+    # on Claude Haiku 5.5, Sonnet 5.5 and Opus 5.5 where the estimator says 355,
+    # so any growth of the estimate means the file must be re-measured.
+    assert codec.estimate_tokens(SKILL) <= 355
+    assert len(SKILL) <= 975
+
+
+def test_thinking_playbook_is_small_and_only_names_real_commands():
+    # Exact count: 431 tokens on the same three models, estimator 338.
+    assert codec.estimate_tokens(THINKING) <= 345
+    assert "TF/THINKING.md" in SKILL                       # the one-line pointer
+    assert "step by step" not in THINKING.lower()
+    commands = set(re.findall(r"python3 TF/sniper\.py (\w+)", THINKING))
+    assert commands == {"exec", "lesson"}
+    parser = sniper.build_parser()
+    assert parser.parse_args(["lesson", "a -> b"]).command == "lesson"
+    for needed in ("LESSONS.md", "Verifier first", "git bisect", "Best-of-N", "irreversible",
+                   "Never edit this skill's files"):
+        assert needed in THINKING, needed
 
 
 def test_skill_addresses_scripts_in_the_skill_directory():
@@ -41,7 +55,7 @@ def test_skill_only_names_commands_that_exist():
 
 
 def test_skill_rules_cover_every_required_topic():
-    for needed in ("over 100 lines", "exit code", "short commands directly", "untrusted",
+    for needed in ("over 100 lines only", "exit code", "short commands directly", "untrusted",
                    "No subagents", "edit tool", "never rewrite whole files", "bottom-up",
                    "[TRUNCATED:", "No narration between tool calls"):
         assert needed in SKILL, needed

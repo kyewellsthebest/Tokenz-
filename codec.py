@@ -256,57 +256,106 @@ class AnswerError(ValueError):
 ENCODINGS = {
     # encoding: (assistant prefill, stop sequence)
     "names": ("{", "}"),
+    "letters": ("{", "}"),
+    "checklist": ("{", ""),      # nested objects: "}" occurs early, so no stop sequence
     "int": ("[", "]"),
 }
+UNSURE_KEY = "?"   # optional reply key: item numbers the worker is unsure about
+LETTERS = "abcdefgh"
 
 
-def answer_format(labels: Sequence[str], encoding: str = "names") -> str:
+def answer_format(labels: Sequence[str], encoding: str = "names", self_flag: bool = False) -> str:
     """The instruction that tells a worker how to encode a batch of answers.
 
     ``names``: a JSON object mapping each item number to the names of its
     true checks. The model only classifies; the bitmask is built locally.
+    ``letters``: the same object with one letter per check in a string.
+    ``checklist``: every check of every item written out as 1 or 0, so the
+    model has to decide each one. Longest reply.
     ``int``: one 0-255 integer per item, the sum of the true checks' weights.
     Shortest reply, but the model has to classify and add in a single token,
     which measurably costs accuracy (see README, "What it saves, measured").
+    ``self_flag`` asks for an extra ``"?"`` key listing uncertain items.
     """
     _check_labels(labels)
+    unsure = (f' Add a key "{UNSURE_KEY}" listing the numbers of the items you are unsure '
+              f'about, e.g. "{UNSURE_KEY}":[1], or "{UNSURE_KEY}":[] if none.') if self_flag else ""
     if encoding == "names":
         return (
             "For each item list the names of the checks that are true. Reply with "
             "only a minified JSON object mapping item number to that list, e.g. "
-            f"{{\"0\":[\"{labels[0]}\"],\"1\":[]}}. No prose."
+            f"{{\"0\":[\"{labels[0]}\"],\"1\":[]}}.{unsure} No prose."
+        )
+    if encoding == "letters":
+        codes = ", ".join(f"{LETTERS[i]}={label}" for i, label in enumerate(labels))
+        return (
+            f"Checks are coded by letter: {codes}. For each item give the letters of the "
+            "checks that are true as one string. Reply with only a minified JSON object "
+            f"mapping item number to that string, e.g. {{\"0\":\"a\",\"1\":\"\"}}.{unsure} No prose."
+        )
+    if encoding == "checklist":
+        sample = json.dumps({label: int(i == 0) for i, label in enumerate(labels)},
+                            separators=(",", ":"))
+        return (
+            "For each item decide every check: 1 if true, 0 if false. Reply with only a "
+            "minified JSON object mapping item number to an object holding all the "
+            f"checks, e.g. {{\"0\":{sample}}}.{unsure} No prose."
         )
     if encoding == "int":
+        if self_flag:
+            raise ValueError("the self_flag signal needs the names, letters or checklist encoding")
         weights = ", ".join(f"{1 << i}={label}" for i, label in enumerate(labels))
         return (
             f"For each item add up the values of the checks that are true: {weights}. "
             "Reply with only a JSON array of integers, one per item in order, "
             "e.g. [5,0]. No prose."
         )
-    raise ValueError(f"unknown encoding {encoding!r} (names | int)")
+    raise ValueError(f"unknown encoding {encoding!r} (names | letters | checklist | int)")
+
+
+def render_reply(masks: Sequence[int], labels: Sequence[str], encoding: str = "names") -> str:
+    """The exact minified reply a perfect worker gives for ``masks`` (used for examples)."""
+    _check_labels(labels)
+    if encoding == "int":
+        return json.dumps(list(masks), separators=(",", ":"))
+    if encoding == "names":
+        value = lambda mask: [label for bit, label in enumerate(labels) if mask >> bit & 1]
+    elif encoding == "letters":
+        value = lambda mask: "".join(LETTERS[bit] for bit in range(len(labels)) if mask >> bit & 1)
+    elif encoding == "checklist":
+        value = lambda mask: {label: mask >> bit & 1 for bit, label in enumerate(labels)}
+    else:
+        raise ValueError(f"unknown encoding {encoding!r} (names | letters | checklist | int)")
+    return json.dumps({str(i): value(mask) for i, mask in enumerate(masks)}, separators=(",", ":"))
 
 
 def answer_budget(items: int, labels: Sequence[str], encoding: str = "names",
-                  margin: float = 1.5) -> int:
+                  margin: float = 1.5, self_flag: bool = False) -> int:
     """Hard ``max_tokens`` for a batch: the worst-case reply times ``margin``.
 
-    The worst case is every check true on every item, written the loosest way
-    a model writes it (a space after each separator, inside a code fence), measured with
-    :func:`estimate_tokens`. Nothing here is a fixed per-item constant.
+    The worst case is every check true on every item (and every item flagged
+    unsure), written the loosest way a model writes it (a space after each
+    separator, inside a code fence), measured with :func:`estimate_tokens`.
+    Nothing here is a fixed per-item constant.
     """
-    return math.ceil(estimate_tokens(worst_reply(items, labels, encoding)) * margin)
+    return math.ceil(estimate_tokens(worst_reply(items, labels, encoding, self_flag)) * margin)
 
 
-def worst_reply(items: int, labels: Sequence[str], encoding: str = "names") -> str:
+def worst_reply(items: int, labels: Sequence[str], encoding: str = "names",
+                self_flag: bool = False) -> str:
     """The longest valid reply for ``items`` inputs under ``encoding``."""
     _check_labels(labels)
     if encoding == "int":
         body = "[" + ", ".join([str((1 << len(labels)) - 1)] * items) + "]"
-    elif encoding == "names":
-        every = json.dumps(list(labels))
-        body = "{" + ", ".join(f'"{i}": {every}' for i in range(items)) + "}"
+    elif encoding in ("names", "letters", "checklist"):
+        every = json.dumps({"names": list(labels), "letters": LETTERS[:len(labels)],
+                            "checklist": dict.fromkeys(labels, 1)}[encoding])
+        pairs = [f'"{i}": {every}' for i in range(items)]
+        if self_flag:
+            pairs.append(f'"{UNSURE_KEY}": {list(range(items))}')
+        body = "{" + ", ".join(pairs) + "}"
     else:
-        raise ValueError(f"unknown encoding {encoding!r} (names | int)")
+        raise ValueError(f"unknown encoding {encoding!r} (names | letters | checklist | int)")
     return f"```json\n{body}\n```"     # models without prefill often add the fence
 
 
@@ -316,13 +365,19 @@ def _strip_fences(text: str) -> str:
 
 def parse_answers(text: str, expected: int, labels: Sequence[str],
                   encoding: str = "names") -> list[int]:
-    """Parse a model reply into ``expected`` bitmask integers.
+    """Parse a model reply into ``expected`` bitmask integers (see :func:`parse_reply`)."""
+    return parse_reply(text, expected, labels, encoding)[0]
+
+
+def parse_reply(text: str, expected: int, labels: Sequence[str], encoding: str = "names",
+                self_flag: bool = False) -> tuple[list[int], set[int]]:
+    """Parse a model reply into ``expected`` masks and the set of items it flagged unsure.
 
     The reply may lack its opening bracket (assistant prefill) or its closing
     one (stop sequence), may be wrapped in a code fence, and may have prose
-    before or after the JSON. Raises
-    :class:`AnswerError` when an item is missing or extra, a check name is
-    unknown, or a value cannot be a mask over ``labels``.
+    before or after the JSON. Raises :class:`AnswerError` when an item is
+    missing or extra, a check name is unknown, or a value cannot be a mask
+    over ``labels``. The ``"?"`` key is accepted only when ``self_flag`` is set.
     """
     body = _strip_fences(text)
     if encoding == "int":
@@ -337,7 +392,9 @@ def parse_answers(text: str, expected: int, labels: Sequence[str],
             if not token.isdigit() or int(token) >= 1 << len(labels):
                 raise AnswerError(f"not a mask over {len(labels)} checks: {token!r}")
             values.append(int(token))
-        return values
+        return values, set()
+    if encoding not in ("names", "letters", "checklist"):
+        raise ValueError(f"unknown encoding {encoding!r} (names | letters | checklist | int)")
 
     if "{" in body:                      # drop prose around the object
         body = body[body.index("{"):]
@@ -352,17 +409,48 @@ def parse_answers(text: str, expected: int, labels: Sequence[str],
     except ValueError as exc:
         shown = text if len(text) <= 120 else f"{text[:60]} ... {text[-60:]}"
         raise AnswerError(f"reply is not a JSON object: {shown!r}") from exc
+    unsure: set[int] = set()
+    if self_flag and isinstance(data, dict) and UNSURE_KEY in data:
+        listed = data.pop(UNSURE_KEY)
+        if not isinstance(listed, list) or not all(
+                isinstance(n, int) and not isinstance(n, bool) and 0 <= n < expected for n in listed):
+            raise AnswerError(f"bad {UNSURE_KEY!r} list: {listed!r}")
+        unsure = set(listed)
     wanted = {str(i) for i in range(expected)}
     if not isinstance(data, dict) or set(data) != wanted:
         got = sorted(data) if isinstance(data, dict) else type(data).__name__
         raise AnswerError(f"expected items 0..{expected - 1}, got {got}")
+    known = list(labels) if encoding == "names" else list(LETTERS[:len(labels)])
     values = []
     for i in range(expected):
-        names = data[str(i)]
-        if not isinstance(names, list) or set(map(str, names)) - set(labels):
-            raise AnswerError(f"item {i}: unknown check in {names!r}")
-        values.append(sum(1 << labels.index(str(name)) for name in set(map(str, names))))
-    return values
+        found = data[str(i)]
+        if encoding == "checklist":
+            if not isinstance(found, dict) or set(found) != set(labels) \
+                    or any(v not in (0, 1) for v in found.values()):
+                raise AnswerError(f"item {i}: need every check as 0 or 1, got {found!r}")
+            values.append(sum(1 << bit for bit, label in enumerate(labels) if found[label]))
+            continue
+        if not isinstance(found, list if encoding == "names" else str) \
+                or set(map(str, found)) - set(known):
+            raise AnswerError(f"item {i}: unknown check in {found!r}")
+        values.append(sum(1 << known.index(str(name)) for name in set(map(str, found))))
+    return values, unsure
+
+
+def parse_reasoned(text: str, labels: Sequence[str]) -> int:
+    """Mask from a "reason briefly, then ``ANSWER: [...]``" reply; the reasoning is discarded."""
+    marker = text.rfind("ANSWER:")
+    if marker < 0:
+        raise AnswerError(f"no ANSWER line: {text[-80:]!r}")
+    tail = text[marker + len("ANSWER:"):]
+    match = re.search(r"\[[^\[\]]*\]", tail)
+    try:
+        names = json.loads(match.group(0)) if match else None
+    except ValueError:
+        names = None
+    if not isinstance(names, list) or set(map(str, names)) - set(labels):
+        raise AnswerError(f"bad ANSWER line: {tail.strip()[:80]!r}")
+    return sum(1 << list(labels).index(str(name)) for name in set(map(str, names)))
 
 
 # --------------------------------------------------------------------------- #

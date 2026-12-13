@@ -5,6 +5,7 @@
     python sniper.py exec "<command>"           run, keep the first failure
     python sniper.py web "<url>"                page as clean Markdown
     python sniper.py patch <file> <start>:<end> replace lines with stdin
+    python sniper.py lesson "<trigger -> fix>"  remember one line for this project
 
 Every byte printed passes through one token circuit breaker.
 """
@@ -26,6 +27,10 @@ import webclean
 from codec import estimate_tokens
 
 DEFAULT_LIMIT = 1200
+LESSONS_FILE = Path(".claude") / "LESSONS.md"
+LESSONS_HEADER = "# Lessons (newest last; one line each: trigger -> what worked)"
+LESSONS_MAX_TOKENS = 400
+LESSON_MAX_CHARS = 240
 JS_SUFFIXES = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"}
 
 
@@ -311,6 +316,46 @@ def cmd_web(url: str, engine: str, allow_private: bool, timeout: float) -> tuple
 # --------------------------------------------------------------------------- #
 
 
+# --------------------------------------------------------------------------- #
+# lesson
+# --------------------------------------------------------------------------- #
+
+
+def cmd_lesson(text: str, path: Path | str = LESSONS_FILE,
+               max_tokens: int = LESSONS_MAX_TOKENS) -> str:
+    """Append one line to the project's lessons file.
+
+    The line is skipped when the file already holds it (compared without case
+    or spacing). The file never grows past ``max_tokens`` estimated tokens:
+    the oldest lines are dropped first. Only this file is ever written.
+    """
+    line = " ".join(text.split())
+    if not line:
+        raise SniperError("lesson needs text, e.g. lesson \"flaky test -> rerun with -p no:randomly\"")
+    if len(line) > LESSON_MAX_CHARS:
+        raise SniperError(f"lesson is {len(line)} characters; keep it under {LESSON_MAX_CHARS}")
+    path = Path(path)
+    kept = []
+    if path.exists():
+        kept = [row[2:] for row in read_text(str(path)).splitlines() if row.startswith("- ")]
+    key = lambda row: "".join(row.lower().split())
+    if key(line) in map(key, kept):
+        return f"{path}: already recorded ({len(kept)} lessons)"
+    kept.append(line)
+    render = lambda rows: "\n".join([LESSONS_HEADER, *(f"- {row}" for row in rows)]) + "\n"
+    dropped = 0
+    while len(kept) > 1 and estimate_tokens(render(kept)) > max_tokens:
+        kept.pop(0)
+        dropped += 1
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temp = tempfile.mkstemp(dir=str(path.parent), prefix=".lessons-")
+    with os.fdopen(handle, "w", encoding="utf-8") as out:
+        out.write(render(kept))
+    os.replace(temp, path)
+    note = f", dropped the {dropped} oldest" if dropped else ""
+    return f"{path}: {len(kept)} lessons, ~{estimate_tokens(render(kept))} tokens{note}"
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="sniper.py", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -349,6 +394,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--expect", metavar="SHA", help="fingerprint from slice --sha; refuse on mismatch")
     p.add_argument("--allow-outside", action="store_true",
                    help="allow files outside the working directory")
+
+    p = sub.add_parser("lesson", help="append one line to .claude/LESSONS.md in this project")
+    p.add_argument("text", help="one line: trigger -> what worked")
     return parser
 
 
@@ -363,6 +411,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "patch":
             replacement = args.text if args.text is not None else sys.stdin.read()
             output = cmd_patch(args.file, args.range, replacement, args.expect, args.allow_outside)
+        elif args.command == "lesson":
+            output = cmd_lesson(args.text)
         elif args.command == "web":
             output, hint = cmd_web(args.url, args.engine, args.allow_private, args.timeout)
         else:

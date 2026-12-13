@@ -37,6 +37,22 @@ interning:
 
 cache:
   warm_first: true               # run one batch alone first when the prefix is cacheable
+  results_file: null             # path of a persistent result cache (same file format as --resume)
+
+# Test-time compute scaling: answer everything cheaply, then spend more only on
+# the answers a signal marks as doubtful.
+cascade:
+  enabled: false
+  signals: [disagree]            # self_flag: the worker lists unsure items under "?"
+                                 # disagree:  a second cheap pass in reverse order differs
+                                 # split:     the item came out of a split-and-retry
+  mode: reason                   # reason = one item per call, three lines of reasoning, then
+                                 #          ANSWER: [...] (the reasoning is discarded locally)
+                                 # direct = one item per call in the normal reply format
+  model: worker                  # worker | orchestrator (which entry of `models` answers)
+  votes: 1                       # calls per escalated item; each check goes with the majority
+  max_share: 0.25                # hard cap: at most this share of distinct inputs is escalated
+  max_tokens: 600                # output cap of one reason-mode call
 
 # USD per million tokens, matched by longest name prefix. Used only to report
 # cost separately from token counts (a token saved on output is worth more).
@@ -47,23 +63,33 @@ prices:
   claude-sonnet-4-6: {input: 3.00, output: 15.00}
 
 # Per-model request shape, matched by longest name prefix.
-#   prefill           the model accepts a trailing assistant message ({ or [ is prefilled)
-#   thinking          value for the Anthropic `thinking.type` field (omit to not send it)
-#   effort            value for Anthropic `output_config.effort` (omit to not send it)
-#   cache_min_tokens  shortest prefix Anthropic will cache for this model
-#   max_tokens_param  OpenAI-compatible name of the output cap
-#   extra_body        merged verbatim into OpenAI-compatible request bodies
+#   prefill            the model accepts a trailing assistant message ({ or [ is prefilled)
+#   thinking           value for the Anthropic `thinking.type` field (omit to not send it)
+#   thinking_budget    `thinking.budget_tokens`, for models that need a fixed budget
+#   effort             value for Anthropic `output_config.effort` (omit to not send it)
+#   max_tokens_margin  replaces output.max_tokens_margin: a thinking model needs room to think
+#   batch_size         replaces batching.batch_size for this model
+#   cache_min_tokens   shortest prefix Anthropic will cache for this model
+#   max_tokens_param   OpenAI-compatible name of the output cap
+#   extra_body         merged verbatim into OpenAI-compatible request bodies
+#   cache_control      OpenAI-compatible only: mark the system block cacheable (OpenRouter)
 model_profiles:
   default:
     prefill: false
   claude-haiku-5-5:
     prefill: false               # a trailing assistant turn is a 400 on this model
-    thinking: disabled           # thinking is on by default and would eat max_tokens
-    effort: low
-    cache_min_tokens: 512
+    thinking: adaptive           # measured 2026-12-13, 64 near-miss snippets, 3 runs each:
+    effort: low                  #   thinking off 36-40/64, low-effort thinking 64/64
+    max_tokens_margin: 8         #   (one call per task, no thinking: 62-64/64)
+    batch_size: 20               # with thinking, 20 per call still scored 64/64 three times
+    cache_min_tokens: 512        # Easy checks only: thinking: disabled and no batch_size line
+                                 #   used 31% fewer tokens on the hard set (11.9k v 17.2k)
+                                 #   and 17% fewer on the easy one, where both scored 30/30
   claude-haiku-4-5:
     prefill: false               # accepted, but measured: no token saving, lower accuracy
-    cache_min_tokens: 4096
+    cache_min_tokens: 4096       # opt-in thinking, measured through OpenRouter: 62-64/64
+                                 #   instead of 52-55/64 for twice the tokens. Here that is
+                                 #   thinking: enabled, thinking_budget: 1024 (not run live)
   claude-sonnet-5-5:
     prefill: false
     effort: medium
@@ -72,11 +98,14 @@ model_profiles:
     prefill: false
     cache_min_tokens: 1024
   # OpenAI-compatible names (provider: openai_compatible)
-  anthropic/claude-haiku-5.5:    # OpenRouter
+  anthropic/claude-haiku-5.5:    # OpenRouter; same choices as claude-haiku-5-5 above
     prefill: false
-    extra_body: {reasoning: {enabled: false}}
-  anthropic/claude-haiku-4.5:
+    extra_body: {reasoning: {effort: low}}
+    max_tokens_margin: 8
+    batch_size: 20
+  anthropic/claude-haiku-4.5:    # opt-in thinking: extra_body {reasoning: {max_tokens: 1024}}
+    prefill: false               #   and max_tokens_margin: 8 (62-64/64 v 52-55/64, 2x tokens)
+  openai/gpt-oss:                # Groq reasoning models cannot switch reasoning off
     prefill: false
-  openai/gpt-oss:                # Groq reasoning models: cannot switch reasoning off,
-    prefill: false               # so also raise output.max_tokens_margin to about 6
     extra_body: {reasoning_effort: low}
+    max_tokens_margin: 6

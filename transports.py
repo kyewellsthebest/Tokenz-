@@ -107,6 +107,8 @@ class AnthropicTransport:
             kwargs["stop_sequences"] = list(request.stop)
         if profile.get("thinking"):
             kwargs["thinking"] = {"type": profile["thinking"]}
+            if profile.get("thinking_budget"):       # models that take a fixed thinking budget
+                kwargs["thinking"]["budget_tokens"] = profile["thinking_budget"]
         if profile.get("effort"):
             kwargs["output_config"] = {"effort": profile["effort"]}
         return kwargs
@@ -172,8 +174,12 @@ class OpenAICompatTransport:
     def build_body(request: Request) -> dict[str, Any]:
         """Translate a :class:`Request` into a chat-completions body."""
         profile = request.profile
+        system: Any = request.static
+        if profile.get("cache_control"):   # OpenRouter passes this through to Anthropic
+            system = [{"type": "text", "text": request.static,
+                       "cache_control": {"type": "ephemeral"}}]
         messages = [
-            {"role": "system", "content": request.static},
+            {"role": "system", "content": system},
             {"role": "user", "content": request.user},
         ]
         if request.prefill and profile.get("prefill"):
@@ -218,6 +224,7 @@ class OpenAICompatTransport:
             input_tokens=usage.get("prompt_tokens", estimate_tokens(request.static + request.user)),
             output_tokens=usage.get("completion_tokens", estimate_tokens(text)),
             cache_read_tokens=details.get("cached_tokens", 0) or 0,
+            cache_write_tokens=details.get("cache_write_tokens", 0) or 0,
             truncated=choice.get("finish_reason") == "length",
             refused=choice.get("finish_reason") == "content_filter",
         )
